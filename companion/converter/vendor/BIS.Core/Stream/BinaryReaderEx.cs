@@ -42,7 +42,7 @@ namespace BIS.Core.Streams
         public uint ReadUInt24()
         {
             Span<byte> b = stackalloc byte[3];
-            ReadExactly(b);
+            BaseStream.ReadExactly(b);
             return (uint)(b[0] | (b[1] << 8) | (b[2] << 16));
         }
 

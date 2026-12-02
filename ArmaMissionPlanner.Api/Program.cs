@@ -53,12 +53,11 @@ static string? FindExternalDataDir(string startPath)
     return null;
 }
 // Инициализируем каталог иконок при старте
-var assetsCatalog = app.Services.GetRequiredService<ArmaAssetsCatalogService>();
-assetsCatalog.Initialize(builder.Environment.ContentRootPath);
-
-
 var externalDataDir = FindExternalDataDir(builder.Environment.ContentRootPath)
                       ?? FindExternalDataDir(AppContext.BaseDirectory);
+
+var assetsCatalog = app.Services.GetRequiredService<ArmaAssetsCatalogService>();
+assetsCatalog.Initialize(builder.Environment.ContentRootPath, externalDataDir);
 
 Console.WriteLine($"[Startup] Папка данных ArmaMissionPlannerData: {externalDataDir ?? "НЕ НАЙДЕНА"}");
 
@@ -216,20 +215,31 @@ public class ArmaAssetsCatalogService
     public List<ArmaMarkerDef> Markers { get; } = new();
     public List<ArmaColorDef> MarkerColors { get; } = new();
 
-    public void Initialize(string contentRoot)
+    public void Initialize(string contentRoot, string? externalDataDir = null)
     {
         // Ищем папку с PNG иконками
-        var iconDirCandidates = new[]
+        var iconDirCandidates = new List<string>();
+        if (!string.IsNullOrEmpty(externalDataDir))
+        {
+            iconDirCandidates.Add(Path.Combine(externalDataDir, "arma-icons"));
+        }
+        iconDirCandidates.AddRange(new[]
         {
             Path.GetFullPath(Path.Combine(contentRoot, "../..","ArmaMissionPlannerData", "arma-icons")),
             Path.GetFullPath(Path.Combine(contentRoot, "..", "arma-planner-ui", "public", "arma-icons")),
             Path.Combine(contentRoot, "arma-icons"),
             Path.Combine(contentRoot, "wwwroot", "arma-icons")
-        };
+        });
         _iconsDir = iconDirCandidates.FirstOrDefault(Directory.Exists);
 
         // Ищем arma_assets_dump_fixed.json
-        var jsonCandidates = new[]
+        var jsonCandidates = new List<string>();
+        if (!string.IsNullOrEmpty(externalDataDir))
+        {
+            jsonCandidates.Add(Path.Combine(externalDataDir, "arma-icons", "arma_assets_dump_fixed.json"));
+            jsonCandidates.Add(Path.Combine(externalDataDir, "arma_assets_dump_fixed.json"));
+        }
+        jsonCandidates.AddRange(new[]
         {
             Path.GetFullPath(Path.Combine(contentRoot, "../..","ArmaMissionPlannerData", "arma-icons", "arma_assets_dump_fixed.json")),
             Path.GetFullPath(Path.Combine(contentRoot, "../..","ArmaMissionPlannerData", "arma_assets_dump_fixed.json")),
@@ -237,7 +247,7 @@ public class ArmaAssetsCatalogService
             Path.GetFullPath(Path.Combine(contentRoot, "..", "arma-planner-ui", "public", "arma_assets_dump_fixed.json")),
             Path.GetFullPath(Path.Combine(contentRoot, "..", "arma-planner-ui", "src", "arma_assets_dump_fixed.json")),
             Path.Combine(contentRoot, "arma_assets_dump_fixed.json")
-        };
+        });
 
         var jsonPath = jsonCandidates.FirstOrDefault(File.Exists);
         if (jsonPath == null && _iconsDir != null)
