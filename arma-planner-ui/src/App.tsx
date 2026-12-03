@@ -1,8 +1,9 @@
 import nativeMarkers from '../public/planner/marker-native.json';
 import {markerAssets} from '../public/planner/wog/marker-catalog.js';
+import {compassBearing,formatAzimuth,formatDistance} from '../public/planner/interactions.mjs';
 import SwtMarkerEditor from './SwtMarkerEditor';
 import Planning2D from './Planning2D';
-import type {PlannerCommand,PlannerSnapshot} from './planning-sync';
+import type {PlannerCommand,PlannerSnapshot,PlannerSaved3DState,RangeCircle} from './planning-sync';
 import Planning3D from './Planning3D';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import L from 'leaflet';
@@ -173,6 +174,397 @@ export interface OcapMapConfig {
   imageSize: number;
   multiplier: number;
   maxZoom: number;
+  hasTopo?: boolean;
+  hasTopoRelief?: boolean;
+  hasTopoDark?: boolean;
+  hasColorRelief?: boolean;
+  dumpedFromArma?: boolean;
+}
+
+export type BaseMapStyle = 'topo' | 'topoRelief' | 'topoDark' | 'colorRelief' | 'satellite' | 'armaContour';
+
+export interface MapLocationName {
+  id: string;
+  name: string;
+  nameEn?: string;
+  type: string;
+  x: number;
+  y: number;
+  radiusA?: number;
+  radiusB?: number;
+}
+
+export interface MapLocationSymbol {
+  icon: string;
+  title: string;
+  x: number;
+  y: number;
+}
+
+export interface WorldLocationsData {
+  worldName?: string;
+  names: MapLocationName[];
+  symbols: MapLocationSymbol[];
+}
+
+const TRANSPARENT_TILE_GIF =
+    'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+interface TopoWorldBundle {
+  coarse: { resolution: number; worldSize: number; heights: number[] } | null;
+  detailMeta: { resolution: number; worldSize: number; cells: number; tileResolution: number; count: number; cellSize: number; assetVersion?: string } | null;
+  nativeTiles: Map<string, Float32Array>;
+  nativePending: Map<string, Promise<Float32Array | null>>;
+  roadMeta: { worldSize: number; tileSize: number; pixels: number; padding: number; version: string; overview: string; tiles: [number, number, string][] } | null;
+  roadOverview: HTMLImageElement | null;
+  roadTileImgs: Map<string, HTMLImageElement>;
+  roadTilePending: Map<string, Promise<HTMLImageElement | null>>;
+}
+
+const topoBundleCache = new Map<string, Promise<TopoWorldBundle>>();
+
+function unpackWoghHeights(buf: ArrayBuffer): Float32Array | null {
+  const b = new Uint8Array(buf);
+  if (b.length >= 4 && b[0] === 87 && b[1] === 79 && b[2] === 71 && b[3] === 72) {
+    if (b.length < 12) return null;
+    const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    const n = v.getUint32(4, true);
+    const mode = v.getUint32(8, true);
+    if (b.length !== 12 + n * 4 || (mode !== 1 && mode !== 2)) return null;
+    const out = new Uint8Array(n * 4);
+    const d = new DataView(out.buffer);
+    let prev = 0;
+    for (let i = 0; i < n; i++) {
+      let val = (b[12 + i] | (b[12 + n + i] << 8) | (b[12 + n * 2 + i] << 16) | (b[12 + n * 3 + i] << 24)) >>> 0;
+      if (mode === 1) val = (val + prev) >>> 0;
+      d.setUint32(i * 4, val, true);
+      prev = val;
+    }
+    return new Float32Array(out.buffer);
+  }
+  return b.byteLength % 4 === 0 ? new Float32Array(buf) : null;
+}
+
+function loadImgAsync(url: string): Promise<HTMLImageElement | null> {
+  return new Promise(resolve => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+function getTopoWorldBundle(worldKey: string): Promise<TopoWorldBundle> {
+  const existing = topoBundleCache.get(worldKey);
+  if (existing) return existing;
+  const p = (async (): Promise<TopoWorldBundle> => {
+    const [coarse, detailMeta, roadMeta] = await Promise.all([
+      fetch(`/terrain/${worldKey}-detail.json`).then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(`/terrain/${worldKey}/index.json`).then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(`/maps/roads/${worldKey}/index.json`).then(r => (r.ok ? r.json() : null)).catch(() => null),
+    ]);
+    let roadOverview: HTMLImageElement | null = null;
+    if (roadMeta?.overview) {
+      roadOverview = await loadImgAsync(`/maps/roads/${worldKey}/${roadMeta.overview}?v=${roadMeta.version || ''}`);
+    }
+    return {
+      coarse,
+      detailMeta,
+      nativeTiles: new Map(),
+      nativePending: new Map(),
+      roadMeta,
+      roadOverview,
+      roadTileImgs: new Map(),
+      roadTilePending: new Map(),
+    };
+  })();
+  topoBundleCache.set(worldKey, p);
+  return p;
+}
+
+async function ensureNativeTerrainTile(worldKey: string, bundle: TopoWorldBundle, tx: number, ty: number): Promise<Float32Array | null> {
+  if (!bundle.detailMeta) return null;
+  const key = `${tx}:${ty}`;
+  if (bundle.nativeTiles.has(key)) return bundle.nativeTiles.get(key)!;
+  if (bundle.nativePending.has(key)) return bundle.nativePending.get(key)!;
+  const job = (async () => {
+    try {
+      const ver = bundle.detailMeta?.assetVersion ? `?v=${bundle.detailMeta.assetVersion}` : '';
+      const r = await fetch(`/terrain/${worldKey}/${tx}-${ty}.bin.gz${ver}`);
+      if (!r.ok) return null;
+      let bytes = await r.arrayBuffer();
+      const sig = new Uint8Array(bytes);
+      if (sig.length >= 2 && sig[0] === 31 && sig[1] === 139 && typeof DecompressionStream !== 'undefined') {
+        bytes = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+      }
+      const arr = unpackWoghHeights(bytes);
+      if (arr && bundle.detailMeta && arr.length === bundle.detailMeta.tileResolution * bundle.detailMeta.tileResolution) {
+        if (bundle.nativeTiles.size > 96) {
+          const first = bundle.nativeTiles.keys().next().value;
+          if (first) bundle.nativeTiles.delete(first);
+        }
+        bundle.nativeTiles.set(key, arr);
+        return arr;
+      }
+    } catch {}
+    return null;
+  })().finally(() => {
+    bundle.nativePending.delete(key);
+  });
+  bundle.nativePending.set(key, job);
+  return job;
+}
+
+async function ensureRoadDetailTile(worldKey: string, bundle: TopoWorldBundle, rx: number, ry: number, file: string): Promise<HTMLImageElement | null> {
+  const key = `${rx}:${ry}`;
+  if (bundle.roadTileImgs.has(key)) return bundle.roadTileImgs.get(key)!;
+  if (bundle.roadTilePending.has(key)) return bundle.roadTilePending.get(key)!;
+  const job = loadImgAsync(`/maps/roads/${worldKey}/${file}?v=${bundle.roadMeta?.version || ''}`).then(img => {
+    bundle.roadTilePending.delete(key);
+    if (img) {
+      if (bundle.roadTileImgs.size > 128) {
+        const first = bundle.roadTileImgs.keys().next().value;
+        if (first) bundle.roadTileImgs.delete(first);
+      }
+      bundle.roadTileImgs.set(key, img);
+    }
+    return img;
+  });
+  bundle.roadTilePending.set(key, job);
+  return job;
+}
+
+function createLiveArmaTopoGridLayer(
+    worldKey: string,
+    mapConfig: OcapMapConfig,
+    tileAlignMode: 'worldSize' | 'imageSize' | 'tms'
+): L.GridLayer {
+  const GridCls = L.GridLayer.extend({
+    createTile(coords: L.Coords, done: L.DoneCallback) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 256;
+
+      (async () => {
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          done(undefined, canvas);
+          return;
+        }
+        const bundle = await getTopoWorldBundle(worldKey);
+        const ws = mapConfig.worldSize || bundle.coarse?.worldSize || 16384;
+        const maxZ = mapConfig.maxZoom || 6;
+        const mult = mapConfig.multiplier || 1;
+        const scale = Math.pow(2, maxZ) / mult;
+        const factor = 1 / scale;
+        const offsetY = tileAlignMode === 'imageSize' ? 256 : ws * factor;
+        const span = 256 / (factor * Math.pow(2, coords.z));
+
+        const x0 = coords.x * span;
+        const x1 = (coords.x + 1) * span;
+        const yTop = (offsetY - (coords.y * 256) / Math.pow(2, coords.z)) / factor;
+        const yBot = (offsetY - ((coords.y + 1) * 256) / Math.pow(2, coords.z)) / factor;
+
+        if (!bundle.coarse || x0 >= ws || yTop <= 0 || x1 <= 0 || yBot >= ws) {
+          ctx.fillStyle = '#bcd6e6';
+          ctx.fillRect(0, 0, 256, 256);
+          done(undefined, canvas);
+          return;
+        }
+
+        const dm = bundle.detailMeta;
+        const useNative = !!dm && span <= 3200;
+        if (useNative && dm) {
+          const tileSpanM = dm.cells * dm.cellSize;
+          const tx0 = Math.max(0, Math.floor((x0 - dm.cellSize * 2) / tileSpanM));
+          const tx1 = Math.min(dm.count - 1, Math.floor((x1 + dm.cellSize * 2) / tileSpanM));
+          const ty0 = Math.max(0, Math.floor((Math.min(yBot, yTop) - dm.cellSize * 2) / tileSpanM));
+          const ty1 = Math.min(dm.count - 1, Math.floor((Math.max(yBot, yTop) + dm.cellSize * 2) / tileSpanM));
+          if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= 16) {
+            const jobs: Promise<unknown>[] = [];
+            for (let ty = ty0; ty <= ty1; ty++) {
+              for (let tx = tx0; tx <= tx1; tx++) {
+                jobs.push(ensureNativeTerrainTile(worldKey, bundle, tx, ty));
+              }
+            }
+            await Promise.all(jobs);
+          }
+        }
+
+        const cn = bundle.coarse.resolution;
+        const ch = bundle.coarse.heights;
+        const sampleHeight = (wx: number, wy: number): number => {
+          const cx = Math.max(0, Math.min(ws, wx));
+          const cy = Math.max(0, Math.min(ws, wy));
+          if (useNative && dm) {
+            const tileSpanM = dm.cells * dm.cellSize;
+            const tx = Math.min(dm.count - 1, Math.floor(cx / tileSpanM));
+            const ty = Math.min(dm.count - 1, Math.floor(cy / tileSpanM));
+            const arr = bundle.nativeTiles.get(`${tx}:${ty}`);
+            if (arr) {
+              const gx = cx / dm.cellSize - tx * dm.cells;
+              const gy = cy / dm.cellSize - ty * dm.cells;
+              const ix = Math.max(0, Math.min(dm.cells - 1, Math.floor(gx)));
+              const iy = Math.max(0, Math.min(dm.cells - 1, Math.floor(gy)));
+              const fx = gx - ix, fy = gy - iy;
+              const tr = dm.tileResolution;
+              const k = iy * tr + ix;
+              return arr[k] + (arr[k + 1] - arr[k]) * fx + (arr[k + tr] - arr[k]) * fy + (arr[k] - arr[k + 1] - arr[k + tr] + arr[k + tr + 1]) * fx * fy;
+            }
+          }
+          const gx = Math.max(0, Math.min(cn - 1.001, (cx / ws) * (cn - 1)));
+          const gy = Math.max(0, Math.min(cn - 1.001, (cy / ws) * (cn - 1)));
+          const ix = Math.floor(gx), iy = Math.floor(gy), fx = gx - ix, fy = gy - iy;
+          const k = iy * cn + ix;
+          return ch[k] + (ch[k + 1] - ch[k]) * fx + (ch[k + cn] - ch[k]) * fy + (ch[k] - ch[k + 1] - ch[k + cn] + ch[k + cn + 1]) * fx * fy;
+        };
+
+        const mPerPx = span / 256;
+        const fineStep = span <= 1800 ? 2.5 : 0;
+        const img = ctx.createImageData(256, 256);
+        const data = img.data;
+
+        // Sample a 258x258 elevation buffer for crisp 1px screen-space contours and gradients
+        const grid = new Float32Array(258 * 258);
+        for (let gy = 0; gy < 258; gy++) {
+          const wy = yTop - (gy - 0.5) * mPerPx;
+          for (let gx = 0; gx < 258; gx++) {
+            const wx = x0 + (gx - 0.5) * mPerPx;
+            grid[gy * 258 + gx] = wx < 0 || wx > ws || wy < 0 || wy > ws ? -15 : sampleHeight(wx, wy);
+          }
+        }
+
+        for (let py = 0; py < 256; py++) {
+          for (let px = 0; px < 256; px++) {
+            const k = (py + 1) * 258 + (px + 1);
+            const z = grid[k];
+            const zR = grid[k + 1];
+            const zD = grid[k + 258];
+            const zL = grid[k - 1];
+            const zU = grid[k - 258];
+            const outIdx = (py * 256 + px) * 4;
+
+            if (z <= 0) {
+              const shore = zR > 0 || zD > 0 || zL > 0 || zU > 0;
+              if (shore) {
+                data[outIdx] = 72; data[outIdx + 1] = 128; data[outIdx + 2] = 168; data[outIdx + 3] = 255;
+              } else {
+                const depth = Math.min(1, Math.abs(z) / 35);
+                data[outIdx] = Math.round(188 - depth * 42);
+                data[outIdx + 1] = Math.round(216 - depth * 38);
+                data[outIdx + 2] = Math.round(234 - depth * 28);
+                data[outIdx + 3] = 255;
+              }
+              continue;
+            }
+
+            const dzdx = (zR - zL) / Math.max(0.5, 2 * mPerPx);
+            const dzdy = (zU - zD) / Math.max(0.5, 2 * mPerPx);
+            const shade = Math.max(-0.24, Math.min(0.24, (-dzdx * 0.72 + dzdy * 0.72) * 0.65));
+            const elev = Math.min(1, z / 550);
+            let r = 244 - elev * 20 + shade * 68;
+            let g = 240 - elev * 24 + shade * 66;
+            let b = 227 - elev * 34 + shade * 58;
+
+            const cross50 = Math.floor(z / 50) !== Math.floor(zR / 50) || Math.floor(z / 50) !== Math.floor(zD / 50);
+            const cross10 = !cross50 && (Math.floor(z / 10) !== Math.floor(zR / 10) || Math.floor(z / 10) !== Math.floor(zD / 10));
+            const crossFine = !cross50 && !cross10 && fineStep > 0 && (Math.floor(z / fineStep) !== Math.floor(zR / fineStep) || Math.floor(z / fineStep) !== Math.floor(zD / fineStep));
+
+            if (cross50) {
+              r = r * 0.42 + 118 * 0.58; g = g * 0.42 + 88 * 0.58; b = b * 0.42 + 56 * 0.58;
+            } else if (cross10) {
+              r = r * 0.68 + 148 * 0.32; g = g * 0.68 + 118 * 0.32; b = b * 0.68 + 82 * 0.32;
+            } else if (crossFine) {
+              r = r * 0.85 + 165 * 0.15; g = g * 0.85 + 140 * 0.15; b = b * 0.85 + 108 * 0.15;
+            }
+
+            data[outIdx] = Math.max(0, Math.min(255, Math.round(r)));
+            data[outIdx + 1] = Math.max(0, Math.min(255, Math.round(g)));
+            data[outIdx + 2] = Math.max(0, Math.min(255, Math.round(b)));
+            data[outIdx + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+
+        // Overlay vector/raster Arma roads at native resolution
+        const rm = bundle.roadMeta;
+        if (rm && span <= 2600 && rm.tiles?.length) {
+          const rts = rm.tileSize || 512;
+          const rx0 = Math.floor(Math.max(0, x0) / rts);
+          const rx1 = Math.floor(Math.min(ws - 1, x1) / rts);
+          const ry0 = Math.floor(Math.max(0, Math.min(yBot, yTop)) / rts);
+          const ry1 = Math.floor(Math.min(ws - 1, Math.max(yBot, yTop)) / rts);
+          const matching = rm.tiles.filter(t => t[0] >= rx0 && t[0] <= rx1 && t[1] >= ry0 && t[1] <= ry1);
+          if (matching.length > 0 && matching.length <= 25) {
+            await Promise.all(matching.map(t => ensureRoadDetailTile(worldKey, bundle, t[0], t[1], t[2])));
+            const pxCore = rm.pixels || 256;
+            const pad = rm.padding || 0;
+            for (const [rx, ry] of matching) {
+              const rImg = bundle.roadTileImgs.get(`${rx}:${ry}`);
+              if (!rImg) continue;
+              const cellX0 = rx * rts;
+              const cellX1 = (rx + 1) * rts;
+              const cellYBot = ry * rts;
+              const cellYTop = (ry + 1) * rts;
+              const dx0 = ((cellX0 - x0) / span) * 256;
+              const dx1 = ((cellX1 - x0) / span) * 256;
+              const dy0 = ((yTop - cellYTop) / span) * 256;
+              const dy1 = ((yTop - cellYBot) / span) * 256;
+              // Note: road tiles in TerrainRoads have row 0 = South (uv.y = fract(roadXY.y / tileSize)), so flip vertically for North-up canvas!
+              ctx.save();
+              ctx.translate(dx0, dy1);
+              ctx.scale(1, -1);
+              ctx.drawImage(rImg, pad, pad, pxCore, pxCore, 0, 0, dx1 - dx0, dy1 - dy0);
+              ctx.restore();
+            }
+          } else if (bundle.roadOverview) {
+            const ovW = bundle.roadOverview.width;
+            const ovH = bundle.roadOverview.height;
+            const dx0 = ((0 - x0) / span) * 256;
+            const dx1 = ((ws - x0) / span) * 256;
+            const dy0 = ((yTop - ws) / span) * 256;
+            const dy1 = ((yTop - 0) / span) * 256;
+            ctx.save();
+            ctx.translate(dx0, dy1);
+            ctx.scale(1, -1);
+            ctx.drawImage(bundle.roadOverview, 0, 0, ovW, ovH, 0, 0, dx1 - dx0, dy1 - dy0);
+            ctx.restore();
+          }
+        } else if (bundle.roadOverview) {
+          const ovW = bundle.roadOverview.width;
+          const ovH = bundle.roadOverview.height;
+          const dx0 = ((0 - x0) / span) * 256;
+          const dx1 = ((ws - x0) / span) * 256;
+          const dy0 = ((yTop - ws) / span) * 256;
+          const dy1 = ((yTop - 0) / span) * 256;
+          ctx.save();
+          ctx.translate(dx0, dy1);
+          ctx.scale(1, -1);
+          ctx.drawImage(bundle.roadOverview, 0, 0, ovW, ovH, 0, 0, dx1 - dx0, dy1 - dy0);
+          ctx.restore();
+        }
+
+        done(undefined, canvas);
+      })().catch(() => done(undefined, canvas));
+
+      return canvas;
+    },
+  });
+
+  return new (GridCls as unknown as new (opts: L.GridLayerOptions) => L.GridLayer)({
+    pane: 'baseMapPane',
+    tileSize: 256,
+    minZoom: 0,
+    maxZoom: Math.max(mapConfig.maxZoom + 3, 9),
+    keepBuffer: 3,
+    noWrap: true,
+    bounds: [
+      [0, 0],
+      [mapConfig.worldSize, mapConfig.worldSize],
+    ],
+    attribution: 'Arma 3 WRP Live Topographic Map',
+  });
 }
 
 function calcMaxZoomFromImageSize(imageSize: number, fallbackZoom = 6): number {
@@ -421,7 +813,30 @@ export default function App() {
 
   const [mapConfig, setMapConfig] = useState<OcapMapConfig>(KNOWN_MAPS.altis);
   const [tileAlignMode, setTileAlignMode] = useState<'worldSize' | 'imageSize' | 'tms'>('worldSize');
+  const [baseMapStyle, setBaseMapStyle] = useState<BaseMapStyle>('topo');
+  const [showMapNames, setShowMapNames] = useState<boolean>(true);
+  const [showMapSymbols, setShowMapSymbols] = useState<boolean>(true);
+  const [mapLocations, setMapLocations] = useState<WorldLocationsData>({ names: [], symbols: [] });
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
+
+  // Инструменты 2D-карты: многосегментная линейка с азимутом и круги радиуса
+  const [mapTool, setMapTool] = useState<'pan' | 'ruler' | 'circle'>('pan');
+  const [rulerPoints, setRulerPoints] = useState<{ x: number; y: number }[]>([]);
+  const [rulerFinished, setRulerFinished] = useState<boolean>(false);
+  const [circleCenter, setCircleCenter] = useState<{ x: number; y: number } | null>(null);
+  const [fixedCircleRadius, setFixedCircleRadius] = useState<number>(0);
+  const [rangeCircles, setRangeCircles] = useState<RangeCircle[]>([]);
+  const [saved3dState, setSaved3dState] = useState<PlannerSaved3DState | null>(null);
+  const [rosterImportModalOpen, setRosterImportModalOpen] = useState<boolean>(false);
+  const [rosterImportText, setRosterImportText] = useState<string>('');
+  const mapToolRef = useRef<'pan' | 'ruler' | 'circle'>('pan');
+  mapToolRef.current = mapTool;
+  const rulerFinishedRef = useRef<boolean>(false);
+  rulerFinishedRef.current = rulerFinished;
+  const circleCenterRef = useRef<{ x: number; y: number } | null>(null);
+  circleCenterRef.current = circleCenter;
+  const fixedCircleRadiusRef = useRef<number>(0);
+  fixedCircleRadiusRef.current = fixedCircleRadius;
 
   const bookingTableRef = useRef<HTMLDivElement>(null);
   const [planning3d, setPlanning3d] = useState(false);
@@ -431,8 +846,16 @@ export default function App() {
   const [planningCommand,setPlanningCommand]=useState<PlannerCommand|null>(null);
   const commandSerial=useRef(0);
   const sendPlanningCommand=(c:Omit<PlannerCommand,'id'>)=>{setPlanningStarted(true);setPlanningCommand({...c,id:++commandSerial.current});};
+  const handleSnapshotUpdate=(snap:PlannerSnapshot)=>{
+    setPlanningSnapshot(snap);
+    if(snap.saved3d)setSaved3dState(snap.saved3d);
+    if(Array.isArray(snap.rangeCircles))setRangeCircles(snap.rangeCircles);
+  };
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const leafletMapRef = useRef<L.Map | null>(null);
+  const baseLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const locationsLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const measureLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const planLayerGroupRef = useRef<L.LayerGroup | null>(null);
 
   const hoveredMarkerIdRef = useRef<string | null>(null);
@@ -508,16 +931,156 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const getSessionStorageKey = (m: MissionInfo) =>
+      `wog-session:v1:${(m.worldName || '').toLowerCase()}:${m.name || ''}`;
+
+  const applySessionPayload = (payload: any, targetMission: MissionInfo) => {
+    if (!payload || typeof payload !== 'object') return;
+    if (payload.selectedSide && targetMission.groups.some(g => g.side === payload.selectedSide)) {
+      setSelectedSide(payload.selectedSide);
+    }
+    if (payload.unitAssignments && typeof payload.unitAssignments === 'object') {
+      setUnitAssignments(payload.unitAssignments);
+    }
+    if (Array.isArray(payload.planMarkers)) {
+      setPlanMarkers(payload.planMarkers);
+    }
+    if (Array.isArray(payload.rangeCircles)) {
+      setRangeCircles(payload.rangeCircles);
+    }
+    if (typeof payload.showMapNames === 'boolean') setShowMapNames(payload.showMapNames);
+    if (typeof payload.showMapSymbols === 'boolean') setShowMapSymbols(payload.showMapSymbols);
+    if (payload.baseMapStyle) setBaseMapStyle(payload.baseMapStyle);
+    if (payload.tileAlignMode) setTileAlignMode(payload.tileAlignMode);
+    if (payload.saved3d && typeof payload.saved3d === 'object') {
+      setSaved3dState(payload.saved3d);
+      setPlanningStarted(true);
+      setPlanningCommand({ id: ++commandSerial.current, action: 'restore-state', state: payload.saved3d });
+    }
+  };
+
   const initMissionState = (data: MissionInfo) => {
     setMission(data);
     const sides = Array.from(new Set(data.groups.map(g => g.side)));
     if (sides.length > 0) setSelectedSide(sides[0]);
     setUnitAssignments({});setPlanningSnapshot(null);setPlanningCommand(null);setPlanningStarted(false);
+    setPlanMarkers([]);
+    setRangeCircles([]);
+    setSaved3dState(null);
+    setRulerPoints([]);
+    setRulerFinished(false);
+    setCircleCenter(null);
+    setMapTool('pan');
     setExpandedGroups({});
     setPopupModal(null);
 
     const fallbackCfg = detectFallbackConfig(data);
     setMapConfig(fallbackCfg);
+
+    try {
+      const savedRaw = localStorage.getItem(getSessionStorageKey(data));
+      if (savedRaw) {
+        const parsed = JSON.parse(savedRaw);
+        applySessionPayload(parsed, data);
+      }
+    } catch {
+      // Игнорируем поврежденный кэш сессии
+    }
+  };
+
+  // Автосохранение сессии планировщика в localStorage для текущей миссии
+  useEffect(() => {
+    if (!mission) return;
+    try {
+      const sessionPayload = {
+        format: 'wog-planner-session-v1',
+        savedAt: new Date().toISOString(),
+        missionName: mission.name,
+        worldName: mission.worldName,
+        selectedSide,
+        baseMapStyle,
+        tileAlignMode,
+        showMapNames,
+        showMapSymbols,
+        unitAssignments,
+        planMarkers,
+        rangeCircles,
+        saved3d: saved3dState,
+      };
+      localStorage.setItem(getSessionStorageKey(mission), JSON.stringify(sessionPayload));
+    } catch {
+      // localStorage quota exceeded or disabled
+    }
+  }, [mission, selectedSide, baseMapStyle, tileAlignMode, showMapNames, showMapSymbols, unitAssignments, planMarkers, rangeCircles, saved3dState]);
+
+  const exportFullSession = () => {
+    if (!mission) return;
+    const sessionPayload = {
+      format: 'wog-planner-session-v1',
+      savedAt: new Date().toISOString(),
+      missionName: mission.name,
+      worldName: mission.worldName,
+      selectedSide,
+      baseMapStyle,
+      tileAlignMode,
+      showMapNames,
+      showMapSymbols,
+      unitAssignments,
+      planMarkers,
+      rangeCircles,
+      saved3d: saved3dState,
+    };
+    const blob = new Blob([JSON.stringify(sessionPayload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeName = (mission.name || 'mission').replace(/[^a-zA-Z0-9а-яА-ЯёЁ_-]+/g, '_');
+    a.href = url;
+    a.download = `${safeName}_${selectedSide || 'all'}_session.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const importFullSessionFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !mission) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      // Поддержка как полного файла сессии wog-planner-session-v1, так и файла 3D-плана wog-planning-1
+      if (parsed.format === 'wog-planning-1') {
+        applySessionPayload({
+          planMarkers: parsed.planMarkers,
+          rangeCircles: parsed.rangeCircles,
+          saved3d: parsed,
+        }, mission);
+        return;
+      }
+      if (parsed.worldName && mission.worldName && parsed.worldName.toLowerCase() !== mission.worldName.toLowerCase()) {
+        if (!confirm(`Сессия сохранена для острова "${parsed.worldName}", а сейчас открыт "${mission.worldName}". Всё равно применить?`)) {
+          return;
+        }
+      }
+      applySessionPayload(parsed, mission);
+    } catch (err) {
+      alert('Не удалось загрузить файл сессии: ' + err);
+    }
+  };
+
+  const resetCurrentSession = () => {
+    if (!mission) return;
+    if (!confirm('Сбросить текущую сессию планировщика (расстановку отрядов, метки SWT, круги радиуса и маршруты)?')) return;
+    try {
+      localStorage.removeItem(getSessionStorageKey(mission));
+    } catch {}
+    setUnitAssignments({});
+    setPlanMarkers([]);
+    setRangeCircles([]);
+    setSaved3dState(null);
+    setRulerPoints([]);
+    setRulerFinished(false);
+    setCircleCenter(null);
+    setPlanningSnapshot(null);
+    setPlanningStarted(false);
   };
 
   useEffect(() => {
@@ -526,9 +1089,11 @@ export default function App() {
     setMapConfig(fallbackCfg);
 
     const worldKey = (mission.worldName || 'altis').toLowerCase().trim();
+    let cancelled = false;
     fetch(`/api/maps/${worldKey}/map.json`)
         .then(r => (r.ok ? r.json() : null))
-        .then((cfg: any) => {
+        .then(async (cfg: any) => {
+          if (cancelled) return;
           if (cfg && cfg.worldSize) {
             const wSize = Number(cfg.worldSize);
             const imgSize = Number(cfg.imageSize || wSize);
@@ -545,10 +1110,47 @@ export default function App() {
               maxZoom: computedMaxZoom,
               name: cfg.name,
               worldname: cfg.worldname || worldKey,
+              hasTopo: cfg.hasTopo !== false && !cfg.dumpedFromArma,
+              hasTopoRelief: !!cfg.hasTopoRelief,
+              hasTopoDark: !!cfg.hasTopoDark,
+              hasColorRelief: !!cfg.hasColorRelief,
+              dumpedFromArma: !!cfg.dumpedFromArma,
             });
+            if (cfg.dumpedFromArma) {
+              setBaseMapStyle('armaContour');
+            } else {
+              // Verify OCAP tile 0/0/0 exists; if not, switch cleanly to Arma contour/satellite
+              const probe = await fetch(`/api/maps/${worldKey}/0/0/0.png`, { method: 'HEAD' }).catch(() => null);
+              if (!cancelled) setBaseMapStyle(probe?.ok ? 'topo' : 'armaContour');
+            }
+          } else {
+            const probe = await fetch(`/api/maps/${worldKey}/0/0/0.png`, { method: 'HEAD' }).catch(() => null);
+            if (!cancelled) setBaseMapStyle(probe?.ok ? 'topo' : 'armaContour');
           }
         })
         .catch(() => {});
+
+    fetch(`/api/maps/${worldKey}/locations`)
+        .then(r => (r.ok ? r.json() : null))
+        .then((locData: WorldLocationsData | null) => {
+          if (cancelled) return;
+          if (locData && (Array.isArray(locData.names) || Array.isArray(locData.symbols))) {
+            setMapLocations({
+              worldName: locData.worldName || worldKey,
+              names: locData.names || [],
+              symbols: locData.symbols || [],
+            });
+          } else {
+            setMapLocations({ names: [], symbols: [] });
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setMapLocations({ names: [], symbols: [] });
+        });
+
+    return () => {
+      cancelled = true;
+    };
   }, [mission]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -638,6 +1240,162 @@ export default function App() {
     } catch (err) {
       alert('Ошибка создания PNG: ' + err);
     }
+  };
+
+  const buildRosterRows = () => {
+    if (!mission) return [];
+    const rows: string[][] = [
+      ['Side', 'CallSign', 'SquadDescription', 'SlotIndex', 'Role', 'PrimaryWeapon', 'ClanOrPlayer', 'UnitId'],
+    ];
+    for (const g of mission.groups.filter(gr => !selectedSide || gr.side === selectedSide)) {
+      g.units.forEach((u, idx) => {
+        const wName = u.primaryWeapon ? (assetNames[u.primaryWeapon] || u.primaryWeapon) : '';
+        rows.push([
+          g.side,
+          g.callSign,
+          g.squadDescription || '',
+          String(idx + 1),
+          u.roleDescription || u.vehicleClass,
+          wName,
+          unitAssignments[u.id] || '',
+          String(u.id),
+        ]);
+      });
+    }
+    return rows;
+  };
+
+  const copyRosterForGoogleSheets = () => {
+    const rows = buildRosterRows();
+    if (rows.length <= 1) return;
+    const tsv = rows
+        .map(r => r.map(cell => String(cell ?? '').replace(/[\t\r\n]+/g, ' ').trim()).join('\t'))
+        .join('\n');
+    navigator.clipboard.writeText(tsv);
+    alert('Расстановка скопирована (TSV) — нажмите Ctrl+V прямо в ячейку Google Таблиц или Excel!');
+  };
+
+  const exportRosterCsv = () => {
+    const rows = buildRosterRows();
+    if (rows.length <= 1) return;
+    const escCsv = (val: string) => {
+      const s = String(val ?? '');
+      return /[",\r\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const csv = '\uFEFF' + rows.map(r => r.map(escCsv).join(',')).join('\r\n');
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(mission?.name || 'mission').replace(/[^a-zA-Z0-9а-яА-ЯёЁ_-]+/g, '_')}_${selectedSide}_roster.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const parseDelimitedLine = (line: string, delim: string): string[] => {
+    const out: string[] = [];
+    let cur = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (inQuotes) {
+        if (ch === '"' && line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else if (ch === '"') {
+          inQuotes = false;
+        } else {
+          cur += ch;
+        }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === delim) {
+        out.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    out.push(cur.trim());
+    return out;
+  };
+
+  const applyRosterImportText = (rawText: string) => {
+    if (!mission || !rawText.trim()) return;
+    const lines = rawText.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim().length > 0);
+    if (lines.length === 0) return;
+
+    const firstLine = lines[0];
+    const delim = firstLine.includes('\t') ? '\t' : firstLine.split(';').length > firstLine.split(',').length ? ';' : ',';
+    const parsedRows = lines.map(l => parseDelimitedLine(l, delim));
+
+    let startIdx = 0;
+    let colSide = 0, colCallSign = 1, colSlot = 3, colTag = 6, colUnitId = 7;
+    const header = parsedRows[0].map(h => h.toLowerCase());
+    if (header.some(h => h.includes('callsign') || h.includes('позывной') || h.includes('unitid') || h.includes('отряд') || h.includes('clan'))) {
+      startIdx = 1;
+      const findCol = (keys: string[], fallback: number) => {
+        const idx = header.findIndex(h => keys.some(k => h.includes(k)));
+        return idx >= 0 ? idx : fallback;
+      };
+      colSide = findCol(['side', 'сторон'], 0);
+      colCallSign = findCol(['callsign', 'позывн', 'отделен'], 1);
+      colSlot = findCol(['slotindex', 'slot', '№', 'номер'], 3);
+      colTag = findCol(['clan', 'player', 'отряд', 'игрок', 'тег', 'tag'], parsedRows[0].length >= 7 ? 6 : parsedRows[0].length - 1);
+      colUnitId = findCol(['unitid', 'id'], -1);
+    } else if (parsedRows[0].length === 2) {
+      // Упрощённый двухколоночный формат из таблиц: Позывной | Отряд
+      colCallSign = 0;
+      colTag = 1;
+      colSlot = -1;
+      colUnitId = -1;
+    }
+
+    const byUnitId = new Map<number, number>();
+    mission.groups.forEach(g => g.units.forEach(u => byUnitId.set(u.id, u.id)));
+
+    let applied = 0;
+    const nextAssignments = { ...unitAssignments };
+
+    for (let r = startIdx; r < parsedRows.length; r++) {
+      const cols = parsedRows[r];
+      const tag = (cols[colTag] ?? '').trim().replace(/^\[|\]$/g, '');
+      const uid = colUnitId >= 0 ? Number(cols[colUnitId]) : NaN;
+      if (Number.isInteger(uid) && byUnitId.has(uid)) {
+        nextAssignments[uid] = tag;
+        applied++;
+        continue;
+      }
+
+      const cs = (cols[colCallSign] ?? '').trim().toLowerCase();
+      if (!cs) continue;
+      const rowSide = colSide >= 0 ? (cols[colSide] ?? '').trim().toUpperCase() : '';
+      const group = mission.groups.find(
+          g =>
+              (!rowSide || g.side.toUpperCase() === rowSide || g.side.toUpperCase() === selectedSide.toUpperCase()) &&
+              g.callSign.trim().toLowerCase() === cs
+      );
+      if (!group) continue;
+
+      const slotNum = colSlot >= 0 ? Number(cols[colSlot]) : NaN;
+      if (Number.isInteger(slotNum) && slotNum >= 1 && slotNum <= group.units.length) {
+        nextAssignments[group.units[slotNum - 1].id] = tag;
+        applied++;
+      } else {
+        group.units.forEach(u => {
+          nextAssignments[u.id] = tag;
+          applied++;
+        });
+      }
+    }
+
+    if (applied === 0) {
+      alert('Не удалось сопоставить ни одного слота. Проверьте колонки CallSign / UnitId / ClanOrPlayer.');
+      return;
+    }
+    setUnitAssignments(nextAssignments);
+    setRosterImportModalOpen(false);
+    setRosterImportText('');
+    alert(`Импортировано назначений слотов: ${applied}`);
   };
 
   const copyBookingAsText = () => {
@@ -781,7 +1539,7 @@ export default function App() {
     const map = L.map(mapContainerRef.current, {
       crs: armaCrs,
       minZoom: 0,
-      maxZoom: maxZoom + 2,
+      maxZoom: Math.max(maxZoom + 3, 9),
       zoomSnap: 0.5,
       doubleClickZoom: false,
       boxZoom: false,
@@ -794,20 +1552,18 @@ export default function App() {
       [currentWorldSize, currentWorldSize],
     ];
 
-    const worldKey = (mission.worldName || 'altis').toLowerCase().trim();
-    // Real georeferenced 2D ground imagery works even without the owner's
-    // optional local OCAP tile directory. Existing topographic tiles sit above it.
-    map.createPane('satelliteBase').style.zIndex='150';
-    L.imageOverlay(`/maps/${worldKey}-satellite.webp`,bounds,{pane:'satelliteBase',attribution:'Arma terrain / WOG Replay'}).addTo(map);
-    L.tileLayer(`/api/maps/${worldKey}/{z}/{x}/{y}.png`, {
-      minZoom: 0,
-      maxZoom: maxZoom + 2,
-      maxNativeZoom: maxZoom,
-      tileSize: 256,
-      noWrap: true,
-      bounds: bounds,
-      tms: tileAlignMode === 'tms',
-    }).addTo(map);
+    // Единый слой подложки (без одновременного рендера спутника под белыми PNG-тайлами!)
+    const basePane = map.createPane('baseMapPane');
+    basePane.style.zIndex = '150';
+    const baseGroup = L.layerGroup().addTo(map);
+    baseLayerGroupRef.current = baseGroup;
+
+    // Слой населённых пунктов, рек, высот и ванильных значков карты
+    const locPane = map.createPane('mapLocationsPane');
+    locPane.style.zIndex = '320';
+    locPane.style.pointerEvents = 'none';
+    const locGroup = L.layerGroup().addTo(map);
+    locationsLayerGroupRef.current = locGroup;
 
     const grid1kmGroup = L.layerGroup().addTo(map);
     const grid100mGroup = L.layerGroup();
@@ -911,6 +1667,9 @@ export default function App() {
       }
     });
 
+    const measureLayer = L.layerGroup().addTo(map);
+    measureLayerGroupRef.current = measureLayer;
+
     const planLayer = L.layerGroup().addTo(map);
     planLayerGroupRef.current = planLayer;
 
@@ -919,8 +1678,65 @@ export default function App() {
     map.on('dblclick', (e: L.LeafletMouseEvent) => {
       L.DomEvent.stopPropagation(e);
       if (!e.latlng || !Number.isFinite(e.latlng.lat) || !Number.isFinite(e.latlng.lng)) return;
+      if (mapToolRef.current === 'ruler') {
+        setRulerFinished(true);
+        return;
+      }
+      if (mapToolRef.current !== 'pan') return;
 
       setPopupModal({x:Number(e.latlng.lng.toFixed(2)),y:Number(e.latlng.lat.toFixed(2)),screenX:e.originalEvent.clientX,screenY:e.originalEvent.clientY});
+    });
+
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      if (!e.latlng || !Number.isFinite(e.latlng.lat) || !Number.isFinite(e.latlng.lng)) return;
+      const orig = e.originalEvent;
+      if (orig.ctrlKey || orig.shiftKey || orig.altKey) return;
+      const px = Number(e.latlng.lng.toFixed(1));
+      const py = Number(e.latlng.lat.toFixed(1));
+
+      if (mapToolRef.current === 'ruler') {
+        setRulerPoints(prev => {
+          if (rulerFinishedRef.current) {
+            setRulerFinished(false);
+            return [{ x: px, y: py }];
+          }
+          const last = prev[prev.length - 1];
+          if (last && Math.hypot(px - last.x, py - last.y) < 0.5) return prev;
+          return [...prev, { x: px, y: py }];
+        });
+      } else if (mapToolRef.current === 'circle') {
+        const fixedR = fixedCircleRadiusRef.current;
+        if (fixedR > 0) {
+          setRangeCircles(prev => [
+            ...prev,
+            { id: crypto.randomUUID(), x: px, y: py, radius: fixedR, color: '#38bdf8' },
+          ]);
+          setCircleCenter(null);
+        } else if (!circleCenterRef.current) {
+          setCircleCenter({ x: px, y: py });
+        } else {
+          const c = circleCenterRef.current;
+          const r = Math.round(Math.hypot(px - c.x, py - c.y) * 10) / 10;
+          if (r >= 1) {
+            setRangeCircles(prev => [
+              ...prev,
+              { id: crypto.randomUUID(), x: c.x, y: c.y, radius: r, color: '#38bdf8' },
+            ]);
+          }
+          setCircleCenter(null);
+        }
+      }
+    });
+
+    map.on('contextmenu', (e: L.LeafletMouseEvent) => {
+      if (mapToolRef.current === 'ruler') {
+        L.DomEvent.stopPropagation(e);
+        setRulerFinished(false);
+        setRulerPoints(prev => prev.slice(0, -1));
+      } else if (mapToolRef.current === 'circle' && circleCenterRef.current) {
+        L.DomEvent.stopPropagation(e);
+        setCircleCenter(null);
+      }
     });
 
     let drawMode: 'freeLine' | 'straightLine' | 'rectStrip' | 'ellipse' | null = null;
@@ -1133,10 +1949,330 @@ export default function App() {
     return () => {
       window.removeEventListener('keydown', handleAltWidthExpand);
       window.removeEventListener('mouseup', finishDrawing);
+      baseLayerGroupRef.current = null;
+      locationsLayerGroupRef.current = null;
+      measureLayerGroupRef.current = null;
       map.remove();
       leafletMapRef.current = null;setPlanningMap(null);
     };
   }, [planning3d, activeTab, mission, mapConfig, tileAlignMode, markerCatalog, colorCatalog]);
+
+  // Переключение единственного базового слоя 2D-карты (устраняет просвечивание спутника при быстром зуме)
+  useEffect(() => {
+    const map = planningMap;
+    const baseGroup = baseLayerGroupRef.current;
+    if (!map || !baseGroup || !mission) return;
+    baseGroup.clearLayers();
+
+    const worldKey = (mission.worldName || 'altis').toLowerCase().trim();
+    const bounds: L.LatLngBoundsExpression = [
+      [0, 0],
+      [mapConfig.worldSize, mapConfig.worldSize],
+    ];
+
+    if (mapContainerRef.current) {
+      mapContainerRef.current.style.backgroundColor =
+          baseMapStyle === 'topoDark'
+              ? '#151f2b'
+              : baseMapStyle === 'satellite' || baseMapStyle === 'colorRelief'
+                  ? '#0f172a'
+                  : '#ebe6dc';
+    }
+
+    if (baseMapStyle === 'satellite') {
+      L.imageOverlay(`/maps/${worldKey}-satellite.webp`, bounds, {
+        pane: 'baseMapPane',
+        attribution: 'Arma 3 Satellite / WOG',
+      }).addTo(baseGroup);
+      // Поверх обзорного спутника автоматически догружаются детальные тайлы из .paa слоёв карты (при открытии через WOG-Planner.exe)
+      const mult = mapConfig.multiplier || 1;
+      L.tileLayer(
+          `/api/maps/${worldKey}/sat/{z}/{x}/{y}.jpg?maxZoom=${mapConfig.maxZoom}&mult=${mult}&ws=${mapConfig.worldSize}`,
+          {
+            pane: 'baseMapPane',
+            minZoom: 2,
+            maxNativeZoom: Math.max(mapConfig.maxZoom + 1, 8),
+            maxZoom: Math.max(mapConfig.maxZoom + 3, 9),
+            tileSize: 256,
+            keepBuffer: 3,
+            noWrap: true,
+            bounds,
+            errorTileUrl: TRANSPARENT_TILE_GIF,
+          }
+      ).addTo(baseGroup);
+    } else if (baseMapStyle === 'armaContour') {
+      createLiveArmaTopoGridLayer(worldKey, mapConfig, tileAlignMode).addTo(baseGroup);
+    } else {
+      const styleSegment =
+          baseMapStyle === 'topo' ? '' : `/${baseMapStyle}`;
+      L.tileLayer(`/api/maps/${worldKey}${styleSegment}/{z}/{x}/{y}.png`, {
+        pane: 'baseMapPane',
+        minZoom: 0,
+        maxZoom: Math.max(mapConfig.maxZoom + 3, 9),
+        maxNativeZoom: mapConfig.maxZoom,
+        tileSize: 256,
+        keepBuffer: 4,
+        noWrap: true,
+        bounds,
+        tms: tileAlignMode === 'tms',
+      }).addTo(baseGroup);
+    }
+
+    return () => {};
+  }, [planningMap, mission, mapConfig, baseMapStyle, tileAlignMode]);
+
+  // Отрисовка названий населённых пунктов, рек, высот и ванильных объектов карты (АЗС, бункеры, церкви, вышки...)
+  useEffect(() => {
+    const map = planningMap;
+    const locGroup = locationsLayerGroupRef.current;
+    if (!map || !locGroup) return;
+
+    const isDarkMap = baseMapStyle === 'satellite' || baseMapStyle === 'topoDark';
+
+    const updateLocationsLayer = () => {
+      locGroup.clearLayers();
+      if (!showMapNames && !showMapSymbols) return;
+
+      const zoom = map.getZoom();
+      const maxZoom = mapConfig.maxZoom || 6;
+      const viewBounds = map.getBounds().pad(0.15);
+      const boxes: { x: number; y: number; w: number; h: number }[] = [];
+
+      const collides = (x: number, y: number, w: number, h: number) => {
+        for (const b of boxes) {
+          if (Math.abs(x - b.x) * 2 < w + b.w && Math.abs(y - b.y) * 2 < h + b.h) return true;
+        }
+        return false;
+      };
+
+      // 1. Ванильные значки карты (бункеры, АЗС, церкви, радиовышки, водонапорные башни и т.д.)
+      if (showMapSymbols && zoom >= Math.max(2, maxZoom - 3.5)) {
+        const symSize = zoom >= maxZoom ? 18 : zoom >= maxZoom - 1.5 ? 15 : 13;
+        for (const sym of mapLocations.symbols) {
+          if (!viewBounds.contains([sym.y, sym.x])) continue;
+          const pt = map.latLngToContainerPoint([sym.y, sym.x]);
+          if (collides(pt.x, pt.y, symSize + 2, symSize + 2)) continue;
+          const assetPath = markerAssets[sym.icon.toLowerCase()];
+          const iconSrc = assetPath ? `/${assetPath}` : `/api/assets/icon/${encodeURIComponent(sym.icon)}`;
+          boxes.push({ x: pt.x, y: pt.y, w: symSize + 2, h: symSize + 2 });
+
+          const icon = L.divIcon({
+            className: '',
+            iconSize: [symSize, symSize],
+            iconAnchor: [symSize / 2, symSize / 2],
+            html: `<img src="${iconSrc}" alt="${sym.title}" title="${sym.title} [${Math.round(sym.x)}, ${Math.round(sym.y)}]" style="width:${symSize}px;height:${symSize}px;object-fit:contain;opacity:0.86;pointer-events:auto;filter:${isDarkMap ? 'invert(1) drop-shadow(0 1px 2px rgba(0,0,0,0.9))' : 'drop-shadow(0 0 1px rgba(255,255,255,0.85))'}" onerror="this.style.display='none'" />`,
+          });
+          L.marker([sym.y, sym.x], { icon, pane: 'mapLocationsPane', interactive: false }).addTo(locGroup);
+        }
+      }
+
+      // 2. Географические названия (столицы, города, деревни, реки/бухты, высоты, аэродромы)
+      if (showMapNames) {
+        const rankOf = (t: string) => {
+          const tl = (t || '').toLowerCase();
+          if (tl.includes('capital')) return 1;
+          if (tl.includes('city')) return 2;
+          if (tl.includes('airport') || tl.includes('strategic')) return 3;
+          if (tl.includes('village')) return 4;
+          if (tl.includes('marine') || tl.includes('water')) return 5;
+          if (tl.includes('hill') || tl.includes('mount')) return 6;
+          return 7;
+        };
+
+        const sortedNames = [...mapLocations.names]
+            .filter(n => n.name && viewBounds.contains([n.y, n.x]))
+            .sort((a, b) => rankOf(a.type) - rankOf(b.type));
+
+        for (const loc of sortedNames) {
+          const rank = rankOf(loc.type);
+          if (rank === 4 && zoom < Math.max(1.5, maxZoom - 4.5)) continue;
+          if (rank === 5 && zoom < Math.max(1.5, maxZoom - 4)) continue;
+          if (rank >= 6 && zoom < Math.max(2.5, maxZoom - 3)) continue;
+
+          const fontSize =
+              rank === 1 ? 14.5 : rank === 2 ? 13 : rank <= 4 ? 11.5 : rank === 5 ? 11.5 : 10.5;
+          const pt = map.latLngToContainerPoint([loc.y, loc.x]);
+          const estW = loc.name.length * (fontSize * 0.62) + 12;
+          const estH = fontSize + 6;
+          if (collides(pt.x, pt.y, estW, estH)) continue;
+          boxes.push({ x: pt.x, y: pt.y, w: estW, h: estH });
+
+          const safeTitle = loc.name
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/>/g, '&gt;');
+          const isWater = rank === 5;
+          const isHill = rank === 6;
+          const textColor = isWater
+              ? (isDarkMap ? '#7dd3fc' : '#1d4ed8')
+              : isHill
+                  ? (isDarkMap ? '#d6d3d1' : '#57534e')
+                  : (isDarkMap ? '#f8fafc' : '#111827');
+          const halo = isDarkMap
+              ? '-1px -1px 2px #020617, 1px -1px 2px #020617, -1px 1px 2px #020617, 1px 1px 2px #020617'
+              : '-1px -1px 0 rgba(255,255,255,0.92), 1px -1px 0 rgba(255,255,255,0.92), -1px 1px 0 rgba(255,255,255,0.92), 1px 1px 0 rgba(255,255,255,0.92), 0 1px 3px rgba(255,255,255,0.8)';
+
+          const icon = L.divIcon({
+            className: '',
+            iconSize: [0, 0],
+            iconAnchor: [0, 0],
+            html: `<div style="transform:translate(-50%,-50%);white-space:nowrap;pointer-events:none;user-select:none;font-size:${fontSize}px;font-weight:${rank <= 2 ? 800 : rank <= 4 ? 700 : 600};font-style:${isWater ? 'italic' : 'normal'};letter-spacing:${rank === 1 ? '0.04em' : '0.01em'};color:${textColor};text-shadow:${halo};">${isHill ? '▲ ' : ''}${safeTitle}</div>`,
+          });
+          L.marker([loc.y, loc.x], { icon, pane: 'mapLocationsPane', interactive: false }).addTo(locGroup);
+        }
+      }
+    };
+
+    updateLocationsLayer();
+    map.on('zoomend moveend', updateLocationsLayer);
+    return () => {
+      map.off('zoomend moveend', updateLocationsLayer);
+      locGroup.clearLayers();
+    };
+  }, [planningMap, mapConfig.maxZoom, mapLocations, showMapNames, showMapSymbols, baseMapStyle]);
+
+  // Горячие клавиши для 2D-линейки и кругов (Escape / Backspace / Enter)
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      const tag = (document.activeElement?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (planning3d || activeTab !== 'map') return;
+      if (ev.key === 'Escape') {
+        if (mapTool === 'ruler') {
+          setRulerPoints([]);
+          setRulerFinished(false);
+        } else if (mapTool === 'circle') {
+          setCircleCenter(null);
+        }
+      } else if (ev.key === 'Backspace' && mapTool === 'ruler') {
+        ev.preventDefault();
+        setRulerFinished(false);
+        setRulerPoints(prev => prev.slice(0, -1));
+      } else if (ev.key === 'Enter' && mapTool === 'ruler' && rulerPoints.length >= 2) {
+        ev.preventDefault();
+        setRulerFinished(true);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [planning3d, activeTab, mapTool, rulerPoints.length]);
+
+  // Отрисовка многосегментной 2D-линейки с азимутом/компасом и кругов радиуса
+  useEffect(() => {
+    const mLayer = measureLayerGroupRef.current;
+    const map = planningMap;
+    if (!mLayer || !map) return;
+    mLayer.clearLayers();
+
+    // 1. Круги по радиусу (сохранённые + живое превью от курсора)
+    for (const c of rangeCircles) {
+      const pts = getRotatedEllipseLatLngs(c.x, c.y, c.radius, c.radius, 0);
+      const poly = L.polygon(pts, {
+        color: c.color || '#38bdf8',
+        weight: 2,
+        dashArray: '6 4',
+        fillColor: c.color || '#38bdf8',
+        fillOpacity: 0.08,
+      }).addTo(mLayer);
+      poly.on('contextmenu', (ev: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(ev);
+        setRangeCircles(prev => prev.filter(item => item.id !== c.id));
+      });
+      const badge = L.divIcon({
+        className: '',
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+        html: `<div style="transform:translate(-50%,-110%);background:rgba(15,23,42,0.9);border:1px solid #38bdf8;color:#e0f2fe;padding:1px 6px;border-radius:4px;font:600 11px/1.3 ui-monospace,monospace;white-space:nowrap;pointer-events:none;">R = ${formatDistance(c.radius)} · Ø ${formatDistance(c.radius * 2)}</div>`,
+      });
+      L.marker([c.y + c.radius, c.x], { icon: badge, interactive: false }).addTo(mLayer);
+    }
+
+    if (mapTool === 'circle' && circleCenter && cursorPos) {
+      const r = fixedCircleRadius > 0 ? fixedCircleRadius : Math.hypot(cursorPos.x - circleCenter.x, cursorPos.y - circleCenter.y);
+      if (r >= 1) {
+        const az = compassBearing([circleCenter.x, circleCenter.y], [cursorPos.x, cursorPos.y]);
+        const pts = getRotatedEllipseLatLngs(circleCenter.x, circleCenter.y, r, r, 0);
+        L.polygon(pts, {
+          color: '#7dd3fc',
+          weight: 2,
+          dashArray: '4 4',
+          fillColor: '#38bdf8',
+          fillOpacity: 0.12,
+          interactive: false,
+        }).addTo(mLayer);
+        L.polyline(
+            [
+              [circleCenter.y, circleCenter.x],
+              [cursorPos.y, cursorPos.x],
+            ],
+            { color: '#bae6fd', weight: 1.8, dashArray: '4 4', interactive: false }
+        ).addTo(mLayer);
+        const previewBadge = L.divIcon({
+          className: '',
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+          html: `<div style="transform:translate(-50%,-130%);background:rgba(12,74,110,0.92);border:1px solid #7dd3fc;color:#f0f9ff;padding:2px 7px;border-radius:4px;font:700 11.5px/1.3 ui-monospace,monospace;white-space:nowrap;pointer-events:none;">R = ${formatDistance(r)} · ${formatAzimuth(az, 'ru')}</div>`,
+        });
+        L.marker([cursorPos.y, cursorPos.x], { icon: previewBadge, interactive: false }).addTo(mLayer);
+      }
+    }
+
+    // 2. Многосегментная ломаная линейка с компасом (азимутом) и суммарной дистанцией
+    const chain =
+        mapTool === 'ruler' && !rulerFinished && rulerPoints.length > 0 && cursorPos
+            ? [...rulerPoints, cursorPos]
+            : rulerPoints;
+
+    if (chain.length > 0) {
+      if (chain.length >= 2) {
+        L.polyline(
+            chain.map(p => [p.y, p.x] as [number, number]),
+            { color: '#facc15', weight: 3, dashArray: rulerFinished ? undefined : '7 5', interactive: false }
+        ).addTo(mLayer);
+      }
+
+      chain.forEach((pt, idx) => {
+        L.circleMarker([pt.y, pt.x], {
+          radius: idx === 0 ? 5 : 4,
+          color: '#0f172a',
+          weight: 1.5,
+          fillColor: idx === 0 ? '#34d399' : '#facc15',
+          fillOpacity: 1,
+          interactive: false,
+        }).addTo(mLayer);
+      });
+
+      let totalDist = 0;
+      for (let i = 1; i < chain.length; i++) {
+        const a = chain[i - 1];
+        const b = chain[i];
+        const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+        if (segLen < 0.5) continue;
+        totalDist += segLen;
+        const az = compassBearing([a.x, a.y], [b.x, b.y]);
+        const mx = (a.x + b.x) / 2;
+        const my = (a.y + b.y) / 2;
+        const segIcon = L.divIcon({
+          className: '',
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+          html: `<div style="transform:translate(-50%,-120%);background:rgba(15,23,42,0.92);border:1px solid #facc15;color:#fef9c3;padding:1.5px 6px;border-radius:4px;font:600 11px/1.3 ui-monospace,monospace;white-space:nowrap;pointer-events:none;box-shadow:0 1px 4px rgba(0,0,0,0.6);">${formatDistance(segLen)} · 🧭 ${formatAzimuth(az, 'ru')}</div>`,
+        });
+        L.marker([my, mx], { icon: segIcon, interactive: false }).addTo(mLayer);
+      }
+
+      if (chain.length >= 3 && totalDist > 0) {
+        const tip = chain[chain.length - 1];
+        const totIcon = L.divIcon({
+          className: '',
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+          html: `<div style="transform:translate(-50%,35%);background:rgba(6,78,59,0.95);border:1px solid #34d399;color:#d1fae5;padding:2px 8px;border-radius:5px;font:700 11.5px/1.3 ui-monospace,monospace;white-space:nowrap;pointer-events:none;box-shadow:0 2px 6px rgba(0,0,0,0.7);">Всего (${chain.length - 1} отр.): ${formatDistance(totalDist)}</div>`,
+        });
+        L.marker([tip.y, tip.x], { icon: totIcon, interactive: false }).addTo(mLayer);
+      }
+    }
+  }, [planningMap, rangeCircles, mapTool, circleCenter, fixedCircleRadius, rulerPoints, rulerFinished, cursorPos]);
 
   useEffect(() => {
     const layer = planLayerGroupRef.current;
@@ -1371,11 +2507,40 @@ export default function App() {
             </div>
           </div>
 
-          <label className="cursor-pointer inline-flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white font-medium px-4 py-2 rounded-lg text-sm transition">
-            <Upload className="w-4 h-4" />
-            <span>{loading ? 'Разбор PBO...' : 'Загрузить .PBO'}</span>
-            <input type="file" accept=".pbo" onChange={handleFileUpload} className="hidden" />
-          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            {mission && (
+                <>
+                  <button
+                      onClick={exportFullSession}
+                      className="inline-flex items-center gap-1.5 bg-sky-700 hover:bg-sky-600 text-white font-medium px-3 py-2 rounded-lg text-xs transition"
+                      title="Сохранить всю сессию планировщика (расстановку отрядов, метки SWT, круги, маршруты 3D и настройки)"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Сохранить сессию (.json)</span>
+                  </button>
+                  <label
+                      className="cursor-pointer inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium px-3 py-2 rounded-lg text-xs transition"
+                      title="Восстановить сохранённую сессию планировщика (.json)"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Загрузить сессию</span>
+                    <input type="file" accept=".json" onChange={importFullSessionFile} className="hidden" />
+                  </label>
+                  <button
+                      onClick={resetCurrentSession}
+                      className="inline-flex items-center gap-1 bg-slate-900 hover:bg-rose-950/70 border border-slate-800 hover:border-rose-700/60 text-slate-400 hover:text-rose-300 px-2.5 py-2 rounded-lg text-xs transition"
+                      title="Очистить сохранённую сессию для этой миссии"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </>
+            )}
+            <label className="cursor-pointer inline-flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white font-medium px-4 py-2 rounded-lg text-sm transition">
+              <Upload className="w-4 h-4" />
+              <span>{loading ? 'Разбор PBO...' : 'Загрузить .PBO'}</span>
+              <input type="file" accept=".pbo" onChange={handleFileUpload} className="hidden" />
+            </label>
+          </div>
         </header>
 
         {/* Полоска параметров WMT и Разведки (Время и Погода) */}
@@ -1529,20 +2694,42 @@ export default function App() {
                         <p className="text-xs text-slate-400">
                           Впишите тег отряда напротив отделения, чтобы отдать его целиком, или раскройте отделение, чтобы поделить слоты между несколькими отрядами.
                         </p>
-                        <div className="flex gap-2">
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                              onClick={copyRosterForGoogleSheets}
+                              className="flex items-center gap-1.5 bg-sky-800 hover:bg-sky-700 text-white px-3 py-1.5 rounded text-xs font-medium transition"
+                              title="Скопировать таблицу слотов в буфер обмена для вставки Ctrl+V в Google Таблицы или Excel"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                            Для Google Таблиц
+                          </button>
+                          <button
+                              onClick={exportRosterCsv}
+                              className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded text-xs font-medium transition"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            Экспорт CSV
+                          </button>
+                          <button
+                              onClick={() => setRosterImportModalOpen(true)}
+                              className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded text-xs font-medium transition"
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                            Импорт CSV / Таблиц
+                          </button>
                           <button
                               onClick={copyBookingAsText}
                               className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded text-xs font-medium transition"
                           >
                             <Copy className="w-3.5 h-3.5" />
-                            Скопировать для Discord
+                            Для Discord
                           </button>
                           <button
                               onClick={exportTableToPng}
                               className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 rounded text-xs font-medium transition"
                           >
                             <Download className="w-3.5 h-3.5" />
-                            Скачать таблицу в PNG
+                            Скачать PNG
                           </button>
                         </div>
                       </div>
@@ -1717,8 +2904,96 @@ export default function App() {
                 )}
 
                 {/* ВКЛАДКА 2: ТАКТИЧЕСКАЯ КАРТА, ТЕХНИКА И SWT MARKERS */}
-                {activeTab === 'map' && <div className="flex gap-2 mb-4"><button className="px-4 py-2 rounded bg-slate-700" onClick={() => setPlanning3d(false)}>2D · существующий план</button><button className="px-4 py-2 rounded bg-emerald-800" onClick={() => {setPlanningStarted(true);setPlanning3d(true);}}>3D · маршруты и видимость</button></div>}
-                <div style={{display: activeTab === 'map' && planning3d ? 'block' : 'none'}}>{planningStarted && <Planning3D key={mission.name + mission.worldName} mission={mission} assignments={unitAssignments} markers={planMarkers} markerCatalog={markerCatalog} colorCatalog={colorCatalog} command={planningCommand} onSnapshot={setPlanningSnapshot} onMarkers={setPlanMarkers} />}</div>
+                {activeTab === 'map' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                      <div className="flex gap-2">
+                        <button
+                            className={`px-4 py-1.5 rounded text-sm font-medium transition ${!planning3d ? 'bg-emerald-700 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                            onClick={() => setPlanning3d(false)}
+                        >
+                          2D · тактическая карта
+                        </button>
+                        <button
+                            className={`px-4 py-1.5 rounded text-sm font-medium transition ${planning3d ? 'bg-emerald-700 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                            onClick={() => {
+                              setPlanningStarted(true);
+                              setPlanning3d(true);
+                            }}
+                        >
+                          3D · маршруты, компас и видимость
+                        </button>
+                      </div>
+
+                      {!planning3d && (
+                          <div className="flex flex-wrap items-center gap-2 text-xs bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-1.5">
+                            <button
+                                onClick={() => setMapTool('pan')}
+                                className={`px-2.5 py-1 rounded font-medium transition ${mapTool === 'pan' ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                            >
+                              Курсор / Метки
+                            </button>
+                            <button
+                                onClick={() => {
+                                  setMapTool(t => (t === 'ruler' ? 'pan' : 'ruler'));
+                                }}
+                                className={`px-2.5 py-1 rounded font-medium transition ${mapTool === 'ruler' ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                                title="Многосегментная линейка с азимутом (ЛКМ — точки, ПКМ — шаг назад, 2x ЛКМ / Enter — фиксация, Esc — сброс)"
+                            >
+                              📏 Линейка + Компас
+                            </button>
+                            {rulerPoints.length > 0 && (
+                                <button
+                                    onClick={() => {
+                                      setRulerPoints([]);
+                                      setRulerFinished(false);
+                                    }}
+                                    className="px-2 py-1 rounded bg-slate-800 hover:bg-rose-950 text-amber-300 hover:text-rose-300 transition"
+                                >
+                                  Сброс линейки
+                                </button>
+                            )}
+                            <button
+                                onClick={() => {
+                                  setCircleCenter(null);
+                                  setMapTool(t => (t === 'circle' ? 'pan' : 'circle'));
+                                }}
+                                className={`px-2.5 py-1 rounded font-medium transition ${mapTool === 'circle' ? 'bg-sky-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                                title="Круги по радиусу (ЛКМ — центр и край, либо укажите точный радиус в метрах; ПКМ по кругу — удалить)"
+                            >
+                              ⭕ Круг радиуса
+                            </button>
+                            {mapTool === 'circle' && (
+                                <label className="flex items-center gap-1 text-slate-300">
+                                  <span>R (м):</span>
+                                  <input
+                                      type="number"
+                                      min={0}
+                                      max={30000}
+                                      step={50}
+                                      value={fixedCircleRadius}
+                                      onChange={e => setFixedCircleRadius(Math.max(0, Number(e.target.value) || 0))}
+                                      placeholder="0 = мышью"
+                                      className="w-20 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-center text-sky-300 font-mono"
+                                      title="0 — задать радиус мышью; >0 — ставить круг указанного радиуса в 1 клик"
+                                  />
+                                </label>
+                            )}
+                            {rangeCircles.length > 0 && (
+                                <button
+                                    onClick={() => {
+                                      setRangeCircles([]);
+                                      setCircleCenter(null);
+                                    }}
+                                    className="px-2 py-1 rounded bg-slate-800 hover:bg-rose-950 text-sky-300 hover:text-rose-300 transition"
+                                >
+                                  Очистить круги ({rangeCircles.length})
+                                </button>
+                            )}
+                          </div>
+                      )}
+                    </div>
+                )}
+                <div style={{display: activeTab === 'map' && planning3d ? 'block' : 'none'}}>{planningStarted && <Planning3D key={mission.name + mission.worldName} mission={mission} assignments={unitAssignments} markers={planMarkers} circles={rangeCircles} markerCatalog={markerCatalog} colorCatalog={colorCatalog} command={planningCommand} onSnapshot={handleSnapshotUpdate} onMarkers={setPlanMarkers} onCircles={setRangeCircles} />}</div>
                 {activeTab === 'map' && !planning3d && (
                     <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
                       <div className="lg:col-span-3 space-y-2">
@@ -1732,9 +3007,45 @@ export default function App() {
                       )}
                     </span>
 
-                          <div className="flex items-center gap-3">
+                          <div className="flex flex-wrap items-center gap-3">
                             <label className="flex items-center gap-1">
-                              <span>Привязка тайлов:</span>
+                              <span>Слой карты:</span>
+                              <select
+                                  value={baseMapStyle}
+                                  onChange={e => setBaseMapStyle(e.target.value as BaseMapStyle)}
+                                  className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-slate-200"
+                              >
+                                <option value="topo">Топографическая (OCAP)</option>
+                                {mapConfig.hasTopoRelief && <option value="topoRelief">Топо + Рельеф</option>}
+                                {mapConfig.hasTopoDark && <option value="topoDark">Тёмная топо</option>}
+                                {mapConfig.hasColorRelief && <option value="colorRelief">Карта высот</option>}
+                                <option value="armaContour">Контур рельефа Arma</option>
+                                <option value="satellite">Спутник</option>
+                              </select>
+                            </label>
+
+                            <label className="flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+                              <input
+                                  type="checkbox"
+                                  checked={showMapNames}
+                                  onChange={e => setShowMapNames(e.target.checked)}
+                                  className="accent-emerald-500"
+                              />
+                              <span>Названия ({mapLocations.names.length})</span>
+                            </label>
+
+                            <label className="flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+                              <input
+                                  type="checkbox"
+                                  checked={showMapSymbols}
+                                  onChange={e => setShowMapSymbols(e.target.checked)}
+                                  className="accent-emerald-500"
+                              />
+                              <span>Объекты карты ({mapLocations.symbols.length})</span>
+                            </label>
+
+                            <label className="flex items-center gap-1">
+                              <span>Привязка:</span>
                               <select
                                   value={tileAlignMode}
                                   onChange={e => setTileAlignMode(e.target.value as any)}
@@ -2121,6 +3432,71 @@ export default function App() {
           )}
         </main>
 
+        {/* МОДАЛКА: ИМПОРТ РАССТАНОВКИ ИЗ GOOGLE ТАБЛИЦ / CSV */}
+        {rosterImportModalOpen && (
+            <div
+                onClick={() => setRosterImportModalOpen(false)}
+                className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-[2000]"
+            >
+              <div
+                  onClick={e => e.stopPropagation()}
+                  className="bg-slate-900 border border-slate-700 rounded-xl max-w-xl w-full p-5 space-y-4 text-xs"
+              >
+                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                  <div>
+                    <h3 className="text-base font-bold text-sky-400">Импорт расстановки (CSV / Google Таблицы)</h3>
+                    <p className="text-slate-400 mt-0.5">
+                      Скопируйте строки прямо из Google Таблиц / Excel (Ctrl+C → Ctrl+V) или выберите файл <code>.csv</code>.
+                    </p>
+                  </div>
+                  <button onClick={() => setRosterImportModalOpen(false)} className="text-slate-400 hover:text-white text-sm">
+                    ✕
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  <label className="cursor-pointer inline-flex items-center gap-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 rounded font-medium text-slate-200 transition">
+                    <Upload className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Загрузить из файла .CSV / .TSV</span>
+                    <input
+                        type="file"
+                        accept=".csv,.tsv,.txt"
+                        className="hidden"
+                        onChange={async e => {
+                          const f = e.target.files?.[0];
+                          e.target.value = '';
+                          if (f) applyRosterImportText(await f.text());
+                        }}
+                    />
+                  </label>
+
+                  <textarea
+                      rows={8}
+                      value={rosterImportText}
+                      onChange={e => setRosterImportText(e.target.value)}
+                      placeholder={'Вставьте скопированные строки из Google Таблиц или формат:\nАльфа 1-1\tKND\nАльфа 1-2\tRSG'}
+                      className="w-full bg-slate-950 border border-slate-800 rounded p-2.5 font-mono text-[11px] outline-none focus:border-sky-500"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2">
+                  <button
+                      onClick={() => setRosterImportModalOpen(false)}
+                      className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+                  >
+                      Отмена
+                  </button>
+                  <button
+                      onClick={() => applyRosterImportText(rosterImportText)}
+                      className="px-4 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white font-semibold"
+                  >
+                    Применить расстановку
+                  </button>
+                </div>
+              </div>
+            </div>
+        )}
+
         {/* МОДАЛКА: СНАРЯЖЕНИЕ ЮНИТА */}
         {inspectedUnit && (
             <div
@@ -2167,18 +3543,24 @@ export default function App() {
                       label: 'Форма',
                       val: inspectedUnit.loadout.uniform,
                       variants: inspectedUnit.loadout.uniformVariants,
+                      load: inspectedUnit.loadout.uniformLoad,
+                      maxLoad: inspectedUnit.loadout.uniformMaxLoad,
                       color: 'text-slate-200',
                     },
                     {
                       label: 'Разгрузка',
                       val: inspectedUnit.loadout.vest,
                       variants: inspectedUnit.loadout.vestVariants,
+                      load: inspectedUnit.loadout.vestLoad,
+                      maxLoad: inspectedUnit.loadout.vestMaxLoad,
                       color: 'text-slate-200',
                     },
                     {
                       label: 'Рюкзак',
                       val: inspectedUnit.loadout.backpack,
                       variants: inspectedUnit.loadout.backpackVariants,
+                      load: inspectedUnit.loadout.backpackLoad,
+                      maxLoad: inspectedUnit.loadout.backpackMaxLoad,
                       color: 'text-slate-200',
                     },
                     {
@@ -2202,11 +3584,25 @@ export default function App() {
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center justify-between gap-1">
                                 <span className="text-[10px] text-slate-500">{slot.label}:</span>
-                                {isRandom && (
-                                    <span className="bg-purple-950 text-purple-300 border border-purple-700/70 px-1.5 py-0.2 rounded text-[10px] font-semibold">
-                                      🎲 Рандом ({slot.variants!.length} вар.)
-                                    </span>
-                                )}
+                                <div className="flex items-center gap-1">
+                                  {(slot as any).maxLoad != null && slot.val && (
+                                      <span
+                                          className={`px-1.5 py-0.2 rounded text-[10px] font-mono ${
+                                              ((slot as any).load ?? 0) > (slot as any).maxLoad + 0.5
+                                                  ? 'bg-rose-950 text-rose-300 border border-rose-700/70'
+                                                  : 'bg-slate-800 text-emerald-300 border border-slate-700'
+                                          }`}
+                                          title="Занятая / максимальная вместимость из конфигов Arma 3"
+                                      >
+                                        {Number((slot as any).load ?? 0).toFixed(0)} / {(slot as any).maxLoad}
+                                      </span>
+                                  )}
+                                  {isRandom && (
+                                      <span className="bg-purple-950 text-purple-300 border border-purple-700/70 px-1.5 py-0.2 rounded text-[10px] font-semibold">
+                                        🎲 Рандом ({slot.variants!.length} вар.)
+                                      </span>
+                                  )}
+                                </div>
                               </div>
                               <div className={`font-mono font-semibold truncate ${slot.color}`} title={slot.val}>
                                 {formatClassTitle(slot.val)}

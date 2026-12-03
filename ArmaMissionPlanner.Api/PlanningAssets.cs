@@ -7,15 +7,36 @@ internal static class PlanningAssets
     private static readonly HashSet<string> Prefixes = ["terrain", "maps", "models", "environment", "roads", "markers"];
     public static void Map(WebApplication app)
     {
-        var roots = (Environment.GetEnvironmentVariable("WOG_PLANNER_ASSETS") ?? "")
-            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-            .Select(Path.GetFullPath).Where(Directory.Exists).ToArray();
+        var envRoots = (Environment.GetEnvironmentVariable("WOG_PLANNER_ASSETS") ?? "")
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries);
+        var envCache = Environment.GetEnvironmentVariable("WOG_PLANNER_CACHE");
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var fallbackList = new List<string>();
+        if (!string.IsNullOrWhiteSpace(envCache))
+        {
+            fallbackList.Add(Path.Combine(envCache, "overrides"));
+            fallbackList.Add(envCache);
+            fallbackList.Add(Path.Combine(envCache, "studio-cache", "assets"));
+        }
+        var portableCache = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "WOG-Planner-Data"));
+        fallbackList.Add(Path.Combine(portableCache, "overrides"));
+        fallbackList.Add(portableCache);
+        fallbackList.Add(Path.Combine(portableCache, "studio-cache", "assets"));
+        if (!string.IsNullOrEmpty(localAppData))
+        {
+            fallbackList.Add(Path.Combine(localAppData, "WOG-Planner", "overrides"));
+            fallbackList.Add(Path.Combine(localAppData, "WOG-Planner"));
+            fallbackList.Add(Path.Combine(localAppData, "WOG-Studio", "assets"));
+        }
+        string[] ResolveActiveRoots() => (envRoots.Length > 0 ? envRoots : fallbackList.ToArray())
+            .Select(Path.GetFullPath).Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         app.MapGet("/api/planning/status", (HttpContext context) =>
-            IsLocal(context) ? Results.Ok(new { available = roots.Length > 0 }) : Results.NotFound());
+            IsLocal(context) ? Results.Ok(new { available = ResolveActiveRoots().Length > 0 }) : Results.NotFound());
         app.Use(async (context, next) =>
         {
             var path = context.Request.Path.Value?.TrimStart('/') ?? "";
             var parts = path.Split('/');
+            var roots = ResolveActiveRoots();
             if (!Prefixes.Contains(parts[0]) || roots.Length == 0) { await next(); return; }
             if (!IsLocal(context) || context.Request.Method is not ("GET" or "HEAD")) { context.Response.StatusCode = 403; return; }
             if (parts.Any(p => p is ".." or "." || p.Contains('\\') || p.Contains(':'))) { context.Response.StatusCode = 400; return; }

@@ -1,5 +1,5 @@
 """Local native geometry and textures, independent of the website's simplified LOD."""
-import copy, hashlib, json, re, subprocess
+import copy, hashlib, json, re, shutil, subprocess
 from pathlib import Path
 
 PROFILES = {'low': (12000, 3000, 1024), 'medium': (30000, 8000, 2048), 'high': (60000, 20000, 4096)}
@@ -16,8 +16,9 @@ def source_for(meta, lookup):
 
 def native_model(raw, meta, base=None, environment=False):
     if not raw['triangles'] or not raw.get('nativeMaterials'):raise ValueError('Нет геометрии или материалов')
-    mirror=not environment and not meta.get('nativeOrigin')
-    signs=(-1,1,-1) if environment else (-1,1,1) if mirror else (1,1,1)
+    unreversed=bool(meta.get('unreversed'))
+    mirror=not environment and not unreversed and not meta.get('nativeOrigin')
+    signs=(-1,1,-1) if (environment or unreversed) else (-1,1,1) if mirror else (1,1,1)
     origin=(0,0,0) if environment else meta.get('nativeOrigin',raw['legacyOrigin'])
     positions=[v*signs[i%3]-origin[i%3] for i,v in enumerate(raw['positions'])]
     materials=copy.deepcopy(raw['nativeMaterials']);indices=[];groups=[]
@@ -111,38 +112,48 @@ def run_upgrade(store, folders, quality, log, app):
                 models.append(('visibility',str(key),visibility_meta,seen[visibility_signature]))
                 visibility_owners[id(visibility_meta)]=meta
     executable=app.CONVERTER
-    if not executable.is_file():raise ValueError('Рядом с утилитой отсутствует WOG-Studio.exe')
+    if not executable.is_file():raise ValueError('Рядом с утилитой отсутствует WOG-Planner.exe')
+    free_bytes=shutil.disk_usage(store.root).free
+    if free_bytes<1024*1024*1024:
+        raise OSError(f'Недостаточно места на диске с кэшем ({free_bytes/(1024**3):.2f} ГБ свободно; для полной замены острова нужно минимум 1–5 ГБ)')
     good=0;actor_overrides={}
-    # Batches keep logs live and isolate a corrupt native model from the rest.
-    for start in range(0,len(jobs),16):
-        batch=jobs[start:start+16]
-        for job in batch:
-            Path(job['output']).unlink(missing_ok=True);Path(job['output']+'.error').unlink(missing_ok=True)
-        batch_path=work/'jobs.json';batch_path.write_text(json.dumps(batch),encoding='utf8')
-        log(f'Модели и исходные текстуры: {start+1}–{min(start+16,len(jobs))} из {len(jobs)}')
-        subprocess.run([str(executable),'--convert',str(work/'index.json'),str(batch_path)],capture_output=True,timeout=900,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        batch_files={j['output'] for j in batch}
-        for kind,key,meta,path in models:
-            if str(path) not in batch_files:continue
-            try:
-                if not path.is_file():raise ValueError('Не удалось прочитать исходный P3D')
-                raw=json.loads(path.read_text(encoding='utf8'));base=store.json(meta['file'],meta.get('assetVersion',''),original=True) if kind=='actor' else None
-                result=native_model(raw,meta,base,kind!='actor')
-                file=meta['file'] if kind=='actor' else 'environment/'+meta['file']
-                app.write_override(store,file,result)
-                if kind=='actor':actor_overrides[key]=result
-                elif kind=='visibility':
-                    visibility_owners[id(meta)]['visibilityFile']=meta['file']
-                    visibility_owners[id(meta)]['visibilitySourceLod']=raw['lod']
-                else:
-                    meta.pop('pack',None);meta.update(bounds=result['bounds'],minY=result['minY'],triangles=len(result['indices'])//3)
-                good+=1
-                report.append({'model':key,'kind':kind,'file':file,'result':'Геометрия и текстуры из установленной сборки','before':len(base['indices'])//3 if base else None,'after':len(result['indices'])//3,'lod':raw['lod'],'missingProxies':raw.get('missingProxies',[]),'missingTextures':[m['missingTexture'] for m in raw['nativeMaterials'] if m.get('missingTexture')]})
-            except Exception as e:report.append({'model':key,'kind':kind,'result':'Сохранена модель сайта: '+str(e)[:160]});log(key+': '+str(e)[:160])
-        app.write_override(store,env_path,environment)
-        if mission:app.write_override(store,mission_path,mission)
-        (store.root/'model-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8')
-        log('Подготовлено моделей: '+str(good))
+    try:
+        # Batches keep logs live and isolate a corrupt native model from the rest.
+        for start in range(0,len(jobs),16):
+            if shutil.disk_usage(store.root).free<512*1024*1024:
+                raise OSError('Остановлено: на диске с кэшем осталось менее 500 МБ свободного места')
+            batch=jobs[start:start+16]
+            for job in batch:
+                Path(job['output']).unlink(missing_ok=True);Path(job['output']+'.error').unlink(missing_ok=True)
+            batch_path=work/'jobs.json';batch_path.write_text(json.dumps(batch),encoding='utf8')
+            log(f'Модели окружения и текстуры: {start+1}–{min(start+16,len(jobs))} из {len(jobs)}')
+            subprocess.run([str(executable),'--convert',str(work/'index.json'),str(batch_path)],capture_output=True,timeout=900,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            batch_files={j['output'] for j in batch}
+            for kind,key,meta,path in models:
+                if str(path) not in batch_files:continue
+                try:
+                    if not path.is_file():raise ValueError('Не удалось прочитать исходный P3D')
+                    raw=json.loads(path.read_text(encoding='utf8'));base=store.json(meta['file'],meta.get('assetVersion',''),original=True) if kind=='actor' else None
+                    result=native_model(raw,meta,base,kind!='actor')
+                    file=meta['file'] if kind=='actor' else 'environment/'+meta['file']
+                    app.write_override(store,file,result)
+                    if kind=='actor':actor_overrides[key]=result
+                    elif kind=='visibility':
+                        visibility_owners[id(meta)]['visibilityFile']=meta['file']
+                        visibility_owners[id(meta)]['visibilitySourceLod']=raw['lod']
+                    else:
+                        meta.pop('pack',None);meta.update(bounds=result['bounds'],minY=result['minY'],triangles=len(result['indices'])//3)
+                    good+=1
+                    report.append({'model':key,'kind':kind,'file':file,'result':'Геометрия и текстуры из установленной сборки','before':len(base['indices'])//3 if base else None,'after':len(result['indices'])//3,'lod':raw['lod'],'missingProxies':raw.get('missingProxies',[]),'missingTextures':[m['missingTexture'] for m in raw['nativeMaterials'] if m.get('missingTexture')]})
+                except Exception as e:report.append({'model':key,'kind':kind,'result':'Сохранена модель сайта: '+str(e)[:160]});log(key+': '+str(e)[:160])
+            for job in batch:
+                Path(job['output']).unlink(missing_ok=True);Path(job['output']+'.error').unlink(missing_ok=True)
+            app.write_override(store,env_path,environment)
+            if mission:app.write_override(store,mission_path,mission)
+            (store.root/'model-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8')
+            log('Подготовлено моделей окружения: '+str(good))
+    finally:
+        (work/'index.json').unlink(missing_ok=True);(work/'jobs.json').unlink(missing_ok=True)
     # Legacy exports may embed geometry in an actor pack instead of separate files.
     try:
         pack=store.json('data/'+store.replay+'/actor-pack.json',original=True)

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using ArmaMissionPlanner.Core.Models;
 using ArmaMissionPlanner.Core.Pbo;
@@ -13,10 +14,27 @@ public static class MissionExtractor
 {
     private static readonly string[] SceneryPrefixes =
     {
-        "Land_", "Misc_", "Fort_", "Wall_", "Sign_", "Fence", "BagFence",
-        "CamoNet", "RoadCone", "RoadBarrier", "Hedgehog", "Trench", "Crater",
-        "Helper", "Clutter", "Lamp", "PowerLines", "Tree", "Bush", "Rock"
+        "Land_", "Misc_", "Fort_", "Wall_", "Sign_", "Fence", "BagFence", "BagBunker", "Sandbag",
+        "CamoNet", "RoadCone", "RoadBarrier", "Hedgehog", "CzechHedgehog", "DragonTeeth",
+        "CncBarrier", "Concrete", "Trench", "Crater", "Dirthump", "Dirtmound",
+        "Helper", "Clutter", "Lamp", "PowerLines", "Tree", "Bush", "Rock", "BluntRock", "SharpRock",
+        "ACE_ConcertinaWire", "Razorwire", "WireFence", "ACE_Wheel", "ACE_Track",
+        "Apex_", "ArrowDesk", "Banner_", "Flag", "BWA3_Flag", "RHS_Flag", "LOP_Flag",
+        "BloodPool", "BloodSplatter", "PortableHelipad", "Helipad", "HeliH",
+        "FirePlace", "Campfire", "Garbage", "Junk", "Tyre", "Tire", "Wooden", "Plank", "Pallet", "Sack",
+        "Ruins", "Target", "ShootingMat", "MapBoard", "WhiteBoard", "NoticeBoard",
+        "WaterTank", "UserTexture", "AmmoCrate_NoInteractive", "MASH", "Tent", "Shelters", "Barrel"
     };
+
+    public static bool IsSceneryOrPropClass(string typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName)) return false;
+        if (SceneryPrefixes.Any(prefix => typeName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+            return true;
+        return typeName.Contains("Wreck", StringComparison.OrdinalIgnoreCase) ||
+               typeName.Contains("_Flag_", StringComparison.OrdinalIgnoreCase) ||
+               typeName.Contains("FlagCarrier", StringComparison.OrdinalIgnoreCase);
+    }
 
     public static MissionInfo Extract(SqmClass root, PboArchive? archive = null, string? pboFileName = null)
     {
@@ -66,6 +84,9 @@ public static class MissionExtractor
             SqfParser.ExtractBriefing(mission, archive);
             ExtractAllScriptFiles(mission, archive);
         }
+
+        ExtractDeformerData(root, missionClass, mission);
+        PopulateContainerCapacities(mission);
 
         AssignDefaultCallSigns(mission.Groups);
 
@@ -271,8 +292,7 @@ public static class MissionExtractor
             SqfParser.PopulateVehicleCargo(veh, archive);
         }
 
-        bool isScenery = SceneryPrefixes.Any(prefix =>
-            typeName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        bool isScenery = IsSceneryOrPropClass(typeName);
         if (isScenery && !veh.Cargo.HasAnyCargo && veh.AceCargoItems.Count == 0)
         {
             return null;
@@ -495,9 +515,181 @@ public static class MissionExtractor
         return text[(start + 1)..].Trim();
     }
 
+    private static void PopulateContainerCapacities(MissionInfo mission)
+    {
+        ArmaCapacityCatalog.EnsureLoaded();
+
+        foreach (var u in mission.Groups.SelectMany(g => g.Units))
+        {
+            var lo = u.Loadout;
+            lo.UniformLoad = ArmaCapacityCatalog.CalculateItemsMass(lo.UniformItems);
+            if (!string.IsNullOrWhiteSpace(lo.Uniform) || lo.UniformVariants.Count > 0)
+            {
+                var (_, maxU) = ArmaCapacityCatalog.GetMinContainerMaxLoad(lo.UniformVariants, lo.Uniform, -1);
+                if (maxU >= 0) lo.UniformMaxLoad = maxU;
+            }
+
+            lo.VestLoad = ArmaCapacityCatalog.CalculateItemsMass(lo.VestItems);
+            if (!string.IsNullOrWhiteSpace(lo.Vest) || lo.VestVariants.Count > 0)
+            {
+                var (_, maxV) = ArmaCapacityCatalog.GetMinContainerMaxLoad(lo.VestVariants, lo.Vest, -1);
+                if (maxV >= 0) lo.VestMaxLoad = maxV;
+            }
+
+            lo.BackpackLoad = ArmaCapacityCatalog.CalculateItemsMass(lo.BackpackItems);
+            if (!string.IsNullOrWhiteSpace(lo.Backpack) || lo.BackpackVariants.Count > 0)
+            {
+                var (_, maxB) = ArmaCapacityCatalog.GetMinContainerMaxLoad(lo.BackpackVariants, lo.Backpack, -1);
+                if (maxB >= 0) lo.BackpackMaxLoad = maxB;
+            }
+        }
+
+        foreach (var v in mission.Vehicles)
+        {
+            v.CargoLoad = Math.Round(
+                ArmaCapacityCatalog.CalculateItemsMass(v.Cargo.Weapons) +
+                ArmaCapacityCatalog.CalculateItemsMass(v.Cargo.Magazines) +
+                ArmaCapacityCatalog.CalculateItemsMass(v.Cargo.Items) +
+                ArmaCapacityCatalog.CalculateItemsMass(v.Cargo.Backpacks), 1);
+            v.CargoMaxLoad = ArmaCapacityCatalog.GetContainerMaxLoad(v.VehicleClass);
+        }
+    }
+
+    private static void ExtractDeformerData(SqmClass root, SqmClass missionClass, MissionInfo mission)
+    {
+        var gridPoints = new List<float[]>();
+        var worldPoints = new List<float[]>();
+
+        var deformRaw = FindCustomAttributeValue(root, "GF_deformString")
+                        ?? FindCustomAttributeValue(missionClass, "GF_deformString");
+
+        if (!string.IsNullOrWhiteSpace(deformRaw))
+        {
+            ParseGfDeformString(deformRaw.Trim(), gridPoints);
+        }
+
+        foreach (var sf in mission.ScriptFiles)
+        {
+            if (string.IsNullOrEmpty(sf.Content)) continue;
+            if (sf.Content.Contains("setTerrainHeight", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (Match m in Regex.Matches(sf.Content, @"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"))
+                {
+                    if (float.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var wx) &&
+                        float.TryParse(m.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var wy) &&
+                        float.TryParse(m.Groups[3].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var wz) &&
+                        wx >= 0 && wy >= 0 && Math.Abs(wz) < 10000)
+                    {
+                        worldPoints.Add(new[] { wx, wy, wz });
+                        if (worldPoints.Count >= 500000) break;
+                    }
+                }
+            }
+        }
+
+        if (gridPoints.Count > 0 || worldPoints.Count > 0)
+        {
+            mission.Deformer = new MissionDeformer
+            {
+                GridPoints = gridPoints,
+                WorldPoints = worldPoints
+            };
+        }
+    }
+
+    private static void ParseGfDeformString(string raw, List<float[]> gridPoints)
+    {
+        try
+        {
+            bool compressed = raw.StartsWith("x", StringComparison.OrdinalIgnoreCase);
+            string jsonPart = compressed ? raw[1..].Trim() : raw;
+            if (!jsonPart.StartsWith("[")) return;
+
+            using var doc = JsonDocument.Parse(jsonPart);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return;
+
+            if (compressed)
+            {
+                foreach (var col in doc.RootElement.EnumerateArray())
+                {
+                    if (col.ValueKind != JsonValueKind.Array || col.GetArrayLength() < 2) continue;
+                    if (!col[0].TryGetInt32(out int gx)) continue;
+
+                    int idx = 0;
+                    foreach (var seg in col.EnumerateArray())
+                    {
+                        if (idx++ == 0) continue;
+                        if (seg.ValueKind != JsonValueKind.Array || seg.GetArrayLength() < 2) continue;
+                        if (!seg[0].TryGetInt32(out int startY)) continue;
+
+                        int sIdx = 0;
+                        foreach (var zEl in seg.EnumerateArray())
+                        {
+                            if (sIdx == 0) { sIdx++; continue; }
+                            if (zEl.TryGetSingle(out float z) && float.IsFinite(z))
+                            {
+                                gridPoints.Add(new[] { (float)gx, (float)(startY + sIdx - 1), z });
+                                if (gridPoints.Count >= 1000000) return;
+                            }
+                            sIdx++;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                foreach (var pt in doc.RootElement.EnumerateArray())
+                {
+                    if (pt.ValueKind == JsonValueKind.Array && pt.GetArrayLength() >= 3 &&
+                        pt[0].TryGetSingle(out float gx) &&
+                        pt[1].TryGetSingle(out float gy) &&
+                        pt[2].TryGetSingle(out float z) &&
+                        float.IsFinite(z))
+                    {
+                        gridPoints.Add(new[] { gx, gy, z });
+                        if (gridPoints.Count >= 1000000) return;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed deformer strings safely
+        }
+    }
+
     private static void ExtractLogicModule(SqmClass logicItem, MissionInfo mission)
     {
         var moduleType = logicItem.GetProperty("type")?.AsString() ?? string.Empty;
+
+        if (moduleType.Equals("ModuleHideTerrainObjects_F", StringComparison.OrdinalIgnoreCase))
+        {
+            var (pos, dirDeg) = ReadPositionAndDirection(logicItem);
+            var areaSize = logicItem.GetProperty("areaSize")?.AsArray().Select(Convert.ToSingle).ToArray() ?? Array.Empty<float>();
+            if (pos.Length >= 3 && areaSize.Length >= 3 && areaSize[0] > 0 && areaSize[2] > 0)
+            {
+                bool isRect = (logicItem.GetProperty("areaIsRectangle")?.AsInt() ?? 0) == 1;
+                var hideAttrs = ReadAllCustomAttributes(logicItem);
+                int mask = 15;
+                if (hideAttrs.TryGetValue("#filter", out var fStr) &&
+                    float.TryParse(fStr, NumberStyles.Float, CultureInfo.InvariantCulture, out float fVal))
+                {
+                    mask = (int)Math.Round(fVal);
+                }
+
+                mission.HideTerrainAreas.Add(new HideTerrainArea
+                {
+                    Hidden = true,
+                    Position = new[] { pos[0], pos[2] },
+                    Size = new[] { areaSize[0], areaSize[2] },
+                    Angle = dirDeg,
+                    Shape = isRect ? "rectangle" : "ellipse",
+                    Mask = mask
+                });
+            }
+            return;
+        }
+
         if (!moduleType.StartsWith("WMT_", StringComparison.OrdinalIgnoreCase))
             return;
 
@@ -618,11 +810,17 @@ public static class MissionExtractor
         var customAttrs = container.GetClass("CustomAttributes");
         if (customAttrs == null) return result;
 
-        foreach (var attrClass in customAttrs.Children.OfType<SqmClass>())
+        CollectCustomAttributesRecursive(customAttrs, result);
+        return result;
+    }
+
+    private static void CollectCustomAttributesRecursive(SqmClass parent, Dictionary<string, string> result)
+    {
+        foreach (var child in parent.Children.OfType<SqmClass>())
         {
-            var propName = attrClass.GetProperty("property")?.AsString();
-            var expName = attrClass.GetProperty("expression")?.AsString();
-            var valData = attrClass.GetClass("Value")?.GetClass("data");
+            var propName = child.GetProperty("property")?.AsString();
+            var expName = child.GetProperty("expression")?.AsString();
+            var valData = child.GetClass("Value")?.GetClass("data");
             var valProp = valData?.GetProperty("value");
 
             if (!string.IsNullOrEmpty(propName) && valProp?.Value != null)
@@ -641,8 +839,11 @@ public static class MissionExtractor
                         result[match.Value] = strVal;
                 }
             }
+            else if (valData == null)
+            {
+                // Recurse into 3DEN CustomAttributes Category0, Category1, Attributes, etc.
+                CollectCustomAttributesRecursive(child, result);
+            }
         }
-
-        return result;
     }
 }

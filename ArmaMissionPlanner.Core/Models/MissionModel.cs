@@ -17,8 +17,26 @@ public class MissionInfo
     public List<MissionVehicle> Vehicles { get; set; } = new();
     public List<MissionMarker> Markers { get; set; } = new();
     public List<PlanningObject> PlanningScene { get; set; } = new();
+    public MissionDeformer? Deformer { get; set; }
+    public List<HideTerrainArea> HideTerrainAreas { get; set; } = new();
     public List<MissionScriptFile> ScriptFiles { get; set; } = new();
     public List<ValidationIssue> ValidationReport { get; set; } = new();
+}
+
+public class MissionDeformer
+{
+    public List<float[]> GridPoints { get; set; } = new();  // [gridX, gridY, heightASL]
+    public List<float[]> WorldPoints { get; set; } = new(); // [worldX, worldY, heightASL]
+}
+
+public class HideTerrainArea
+{
+    public bool Hidden { get; set; } = true;
+    public float[] Position { get; set; } = Array.Empty<float>(); // [worldX, worldY]
+    public float[] Size { get; set; } = Array.Empty<float>();     // [halfWidthA, halfHeightB]
+    public float Angle { get; set; }                              // degrees
+    public string Shape { get; set; } = "ellipse";                // "rectangle" | "ellipse"
+    public int Mask { get; set; } = 15;
 }
 
 public class MissionIntel
@@ -125,10 +143,16 @@ public class UnitLoadout
     public List<string> LinkedItems { get; set; } = new();
     public Dictionary<string, int> ItemsAndMagazines { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
-    // Детализация по контейнерам для проверки переполнения (П. 5.5)
+    // Детализация по контейнерам для проверки переполнения (П. 5.5) и UI-инспектора
     public Dictionary<string, int> UniformItems { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, int> VestItems { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, int> BackpackItems { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public double UniformLoad { get; set; }
+    public double? UniformMaxLoad { get; set; }
+    public double VestLoad { get; set; }
+    public double? VestMaxLoad { get; set; }
+    public double BackpackLoad { get; set; }
+    public double? BackpackMaxLoad { get; set; }
 }
 
 public class MissionVehicle
@@ -148,6 +172,8 @@ public class MissionVehicle
     public float Health { get; set; } = 1f;
     public float Ammo { get; set; } = 1f;
     public int AceCargoSpace { get; set; } = -1;
+    public double CargoLoad { get; set; }
+    public double? CargoMaxLoad { get; set; }
     public Dictionary<string, int> AceCargoItems { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> CustomAttributes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 

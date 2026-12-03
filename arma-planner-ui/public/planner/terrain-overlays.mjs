@@ -34,9 +34,10 @@ export function zoneOutline(zone){
 }
 
 export function gameplayObject(unit){
-  if(unit.scenery||/wreck|ammobox|crate|mash|tent|supply|ruins|^box_|_box_/i.test(unit.vehicleClass||''))return false;
+  const cls=unit.vehicleClass||'';
+  if(unit.scenery||/wreck|ammobox|crate|mash|tent|supply|ruins|^box_|_box_|^barrel|^ace_concertinawire|^ace_wheel|^ace_track|^apex_|^arrowdesk|^banner_|^flag|_flag_|^bloodpool|^bloodsplatter|^bluntrock|^sharprock|^storagebladder|^flexibletank|^cargonet|^slingload|^portablehelipad|^helipad|^helih|^fireplace|^campfire|^garbage|^junk|^wooden|^plank|^pallet|^sack|^sandbag|^bagbunker|^bagfence|^razorwire|^wirefence|^cncbarrier|^dragonteeth|^czechhedgehog|^hedgehog|^roadcone|^roadbarrier|^camonet|^ammocrate_nointeractive|^watertank|^usertexture/i.test(cls))return false;
   if(typeof unit.gameplay==='boolean')return unit.gameplay;
-  if(/^land_|house|building|fence/i.test(unit.vehicleClass||''))return false;
+  if(/^land_|^misc_|^fort_|^wall_|^sign_|house|building|fence/i.test(cls))return false;
   if(['foot','wheeled','tracked','air','water'].includes(unit.mobility))return true;
-  return /dshk|zu[_-]?23|2b14|mortar|kornet|fagot|ags[_-]?30|tow[_-]?tripod|m2static|static[_-]?(mg|dshk)|staticweapon/i.test(unit.vehicleClass||'');
+  return /dshk|kord|nsv|zu[_-]?23|2b14|2b9|m252|m224|mortar|kornet|fagot|konkurs|metis|spg[_-]?9|ags[_-]?30|mk19|tow[_-]?tripod|m2static|d30|m119|static[_-]?(mg|dshk|at|aa|cannon|mortar|grenade)|staticweapon/i.test(cls);
 }

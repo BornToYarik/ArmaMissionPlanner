@@ -23,8 +23,8 @@ test('rectangles preserve sharp corners before terrain subdivision',()=>{
   assert.deepEqual(points,[[8,16,0],[12,16,0],[12,24,0],[8,24,0],[8,16,0]]);
 });
 test('RTS selection excludes buildings, wrecks and supplies while retaining static weapons',()=>{
-  for(const vehicleClass of ['Land_House','Land_Qalat','Mi8Wreck','lex_82mm_ammobox','MASH_EP1','Box_NATO_Ammo_F']){
-    assert.equal(gameplayObject({vehicleClass,mobility:'static'}),false,vehicleClass);
+  for(const vehicleClass of ['Land_House','Land_Qalat','Mi8Wreck','lex_82mm_ammobox','MASH_EP1','Box_NATO_Ammo_F','Barrel1','ACE_ConcertinaWire','Banner_01_F','StorageBladder_01_fuel_sand_F']){
+    assert.equal(gameplayObject({vehicleClass,mobility:'wheeled'}),false,vehicleClass);
   }
   assert.equal(gameplayObject({vehicleClass:'Land_House',mobility:'wheeled'}),false);
   assert.equal(gameplayObject({vehicleClass:'Box_NATO_Ammo_F',mobility:'wheeled'}),false);

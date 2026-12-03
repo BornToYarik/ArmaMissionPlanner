@@ -6,12 +6,12 @@ using System.Text.Json;
 
 namespace ArmaMissionPlanner.Core.Sqm;
 
-public record ArmaCapacityEntry(double Mass, double MaxLoad, double AceCargoSpace);
+public record ArmaCapacityEntry(double Mass, double MaxLoad, double AceCargoSpace, bool ExplicitZeroMaxLoad = false);
 
 public static class ArmaCapacityCatalog
 {
     private static readonly object LockObj = new();
-    private static bool _loaded;
+    private static readonly Dictionary<string, DateTime> LoadedFilesUtc = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, ArmaCapacityEntry> Entries = new(StringComparer.OrdinalIgnoreCase);
 
     public static IReadOnlyDictionary<string, ArmaCapacityEntry> GetAll()
@@ -19,74 +19,127 @@ public static class ArmaCapacityCatalog
         EnsureLoaded();
         return Entries;
     }
-    private static string? FindInventoryJsonPath(string? baseDir = null)
-{
-    var dir = new DirectoryInfo(baseDir ?? AppContext.BaseDirectory);
-
-    while (dir != null)
+    private static IEnumerable<string> FindInventoryJsonPaths(string? baseDir = null)
     {
-        // Проверяем и саму папку, и соседнюю/дочернюю ArmaMissionPlannerData
-        string[] foldersToCheck =
-        {
-            Path.Combine(dir.FullName,"../..", "ArmaMissionPlannerData"),
-            Path.Combine(dir.FullName, "ArmaMissionPlannerData", "arma-icons"),
-            dir.FullName
-        };
+        var found = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var folder in foldersToCheck)  
+        var dir = new DirectoryInfo(baseDir ?? AppContext.BaseDirectory);
+        while (dir != null)
         {
-            if (!Directory.Exists(folder)) continue;
+            string[] foldersToCheck =
+            {
+                Path.Combine(dir.FullName, "ArmaMissionPlannerData"),
+                Path.Combine(dir.FullName, "../..", "ArmaMissionPlannerData"),
+                Path.Combine(dir.FullName, "ArmaMissionPlannerData", "arma-icons"),
+                dir.FullName
+            };
 
-            // Проверяем оба варианта названия (с 'n' и с опечаткой без 'n')
-            var p1 = Path.Combine(folder, "inventory.json");
-            if (File.Exists(p1)) return p1;
+            foreach (var folder in foldersToCheck)
+            {
+                if (!Directory.Exists(folder)) continue;
+                var p1 = Path.GetFullPath(Path.Combine(folder, "inventory.json"));
+                if (File.Exists(p1) && seen.Add(p1))
+                    found.Add(p1);
+            }
+
+            dir = dir.Parent;
         }
 
-        dir = dir.Parent;
+        // Дополнительно подхватываем локальный дамп из сборки Arma 3 от WOG-Planner.exe
+        var companionCandidates = new List<string>();
+        var envCache = Environment.GetEnvironmentVariable("WOG_PLANNER_CACHE");
+        if (!string.IsNullOrWhiteSpace(envCache))
+            companionCandidates.Add(Path.Combine(envCache, "inventory.json"));
+        companionCandidates.Add(Path.Combine(AppContext.BaseDirectory, "..", "WOG-Planner-Data", "inventory.json"));
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrEmpty(localAppData))
+            companionCandidates.Add(Path.Combine(localAppData, "WOG-Planner", "inventory.json"));
+
+        foreach (var cand in companionCandidates)
+        {
+            var companionInv = Path.GetFullPath(cand);
+            if (File.Exists(companionInv) && seen.Add(companionInv))
+                found.Add(companionInv);
+        }
+
+        return found;
     }
 
-    return null;
-}
+    private static void LoadJsonIntoEntries(string jsonPath)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllText(jsonPath));
+        if (doc.RootElement.ValueKind != JsonValueKind.Array) return;
+
+        foreach (var el in doc.RootElement.EnumerateArray())
+        {
+            if (el.ValueKind == JsonValueKind.Array && el.GetArrayLength() >= 4)
+            {
+                var cls = el[0].GetString();
+                if (string.IsNullOrWhiteSpace(cls)) continue;
+                double mass = el[1].TryGetDouble(out var m) ? m : 0;
+                double maxLoad = el[2].TryGetDouble(out var ml) ? ml : 0;
+                double aceSpace = el[3].TryGetDouble(out var ac) ? ac : 0;
+                bool explicitZero = el.GetArrayLength() >= 5 && el[4].TryGetInt32(out var ez) && ez == 1;
+                if (Entries.TryGetValue(cls, out var prev))
+                {
+                    double nextMax = maxLoad > 0 ? maxLoad : (explicitZero ? 0 : prev.MaxLoad);
+                    Entries[cls] = new ArmaCapacityEntry(
+                        mass > 0 ? mass : prev.Mass,
+                        nextMax,
+                        aceSpace > 0 ? aceSpace : prev.AceCargoSpace,
+                        nextMax == 0 && (explicitZero || prev.ExplicitZeroMaxLoad));
+                }
+                else
+                {
+                    Entries[cls] = new ArmaCapacityEntry(mass, maxLoad, aceSpace, explicitZero && maxLoad == 0);
+                }
+            }
+        }
+    }
+
     public static void EnsureLoaded(string? baseDir = null)
     {
         lock (LockObj)
         {
-            if (_loaded && Entries.Count > 0) return;
-
-           var jsonPath = FindInventoryJsonPath();
-            if (jsonPath == null)
+            var paths = FindInventoryJsonPaths(baseDir).ToList();
+            if (paths.Count == 0)
             {
-                Console.WriteLine($"[ArmaCapacity] ОШИБКА: Файл inventory.json не найден! Проверено от: {AppContext.BaseDirectory}");
+                if (Entries.Count == 0)
+                    Console.WriteLine($"[ArmaCapacity] Файл inventory.json пока не найден (проверено от: {AppContext.BaseDirectory})");
                 return;
             }
 
-            Console.WriteLine($"[ArmaCapacity] Найден файл весов: {jsonPath}");
-
-            try
+            bool anyNewOrUpdated = false;
+            foreach (var jsonPath in paths)
             {
-                using var doc = JsonDocument.Parse(File.ReadAllText(jsonPath));
-                if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                var mtime = File.GetLastWriteTimeUtc(jsonPath);
+                if (!LoadedFilesUtc.TryGetValue(jsonPath, out var prevTime) || prevTime != mtime)
                 {
-                    foreach (var el in doc.RootElement.EnumerateArray())
-                    {
-                        if (el.ValueKind == JsonValueKind.Array && el.GetArrayLength() >= 4)
-                        {
-                            var cls = el[0].GetString();
-                            if (string.IsNullOrWhiteSpace(cls)) continue;
-                            double mass = el[1].TryGetDouble(out var m) ? m : 0;
-                            double maxLoad = el[2].TryGetDouble(out var ml) ? ml : 0;
-                            double aceSpace = el[3].TryGetDouble(out var ac) ? ac : 0;
-                            Entries[cls] = new ArmaCapacityEntry(mass, maxLoad, aceSpace);
-                        }
-                    }
+                    anyNewOrUpdated = true;
+                    break;
                 }
-                _loaded = true;
-                Console.WriteLine($"[ArmaCapacity] Загружено {Entries.Count} записей веса и вместимости из {jsonPath}");
             }
-            catch (Exception ex)
+            if (!anyNewOrUpdated && Entries.Count > 0) return;
+
+            foreach (var jsonPath in paths)
             {
-                Console.WriteLine($"[ArmaCapacity] Ошибка чтения invetory.json: {ex.Message}");
+                try
+                {
+                    var mtime = File.GetLastWriteTimeUtc(jsonPath);
+                    if (LoadedFilesUtc.TryGetValue(jsonPath, out var prevTime) && prevTime == mtime)
+                        continue;
+                    LoadJsonIntoEntries(jsonPath);
+                    LoadedFilesUtc[jsonPath] = mtime;
+                    Console.WriteLine($"[ArmaCapacity] Подключен дамп весов/вместимости: {jsonPath}");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[ArmaCapacity] Ошибка чтения {jsonPath}: {ex.Message}");
+                }
             }
+
+            Console.WriteLine($"[ArmaCapacity] Итого записей веса и вместимости: {Entries.Count}");
         }
     }
     
@@ -152,8 +205,11 @@ public static class ArmaCapacityCatalog
     {
         EnsureLoaded();
         if (string.IsNullOrWhiteSpace(className)) return null;
-        if (Entries.TryGetValue(className, out var entry) && entry.MaxLoad > 0)
-            return entry.MaxLoad;
+        if (Entries.TryGetValue(className, out var entry))
+        {
+            if (entry.MaxLoad > 0) return entry.MaxLoad;
+            if (entry.ExplicitZeroMaxLoad) return 0;
+        }
         return null;
     }
 
@@ -176,7 +232,7 @@ public static class ArmaCapacityCatalog
         foreach (var cls in candidates)
         {
             var load = GetContainerMaxLoad(cls);
-            if (load.HasValue && load.Value > 0 && load.Value < minLoad)
+            if (load.HasValue && load.Value < minLoad)
             {
                 minLoad = load.Value;
                 minCls = cls;

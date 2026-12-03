@@ -69,7 +69,7 @@ def pbo_members(blob):
     return result
 
 def rap(blob,config=False):
-    p=16;nodes=0;active=set()
+    p=16;nodes=0;active=set();node_limit=5000000 if config else 500000
     def read(fmt):
         nonlocal p
         n=struct.calcsize('<'+fmt)
@@ -79,7 +79,10 @@ def rap(blob,config=False):
         nonlocal p
         end=blob.find(b'\0',p)
         if end<0 or end-p>MAX_MEMBER:raise InvalidMission('rap-string')
-        s=blob[p:end].decode('utf8',errors='replace');p=end+1;return s
+        raw=blob[p:end]
+        try:s=raw.decode('utf8',errors='strict')
+        except UnicodeDecodeError:s=raw.decode('cp1251',errors='replace')
+        p=end+1;return s
     def count():
         value=0
         for shift in range(0,35,7):
@@ -90,10 +93,11 @@ def rap(blob,config=False):
         raise InvalidMission('rap-count')
     def value(t,depth):
         if depth>64:raise InvalidMission('rap-depth')
-        if t==0:return zero()
+        if t in (0,4):return zero()
         if t==1:return read('f')
         if t==2:return read('i')
         if t==3:return [value(read('B'),depth+1) for _ in range(count())]
+        if t==6:return read('q')
         raise InvalidMission('rap-value')
     def body(at,depth=0):
         nonlocal p,nodes
@@ -101,7 +105,7 @@ def rap(blob,config=False):
         active.add(at);p=at;result={'__inherit':zero()}
         for _ in range(count()):
             nodes+=1
-            if nodes>500000:raise InvalidMission('rap-nodes')
+            if nodes>node_limit:raise InvalidMission('rap-nodes')
             t=read('B')
             if t==0:
                 name=zero();offset=read('I');saved=p;result[name]=body(offset,depth+1);p=saved
@@ -110,30 +114,108 @@ def rap(blob,config=False):
             elif t==2:
                 name=zero();result[name]=[value(read('B'),0) for _ in range(count())]
             elif t in (3,4):result[zero()]=({'__external':True} if t==3 else {'__delete':True}) if config else {}
+            elif t==5:
+                flag=read('i');name=zero();arr=[value(read('B'),0) for _ in range(count())]
+                result[name]=(result[name]+arr) if (flag==1 and isinstance(result.get(name),list)) else arr
             else:raise InvalidMission('rap-type')
         active.remove(at);return result
     return body(16)
 
-TOKEN=re.compile(r'\s+|//[^\n]*|/\*[\s\S]*?\*/|"(?:""|[^"\\]|\\.)*"|-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[A-Za-z_$][\w$]*|[^\s]')
-def text_sqm(blob,config=False):
-    text=blob.decode('utf-8-sig',errors='strict');tokens=[m.group() for m in TOKEN.finditer(text) if not m.group().isspace() and not m.group().startswith(('//','/*'))];i=0;nodes=0
-    if len(tokens)>3000000:raise InvalidMission('sqm-size')
+TOKEN=re.compile(r'\s+|//[^\n]*|/\*[\s\S]*?\*/|"(?:""|[^"])*"|-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[A-Za-z_$][\w$]*|[^\s]')
+def _expand_includes(text,include_fn,depth=0):
+    if not include_fn or depth>8:return text
+    out=[]
+    for line in text.splitlines():
+        m=re.match(r'^\s*#\s*include\s+[<"]([^>"]+)[>"]',line)
+        if m:
+            inc=include_fn(m.group(1))
+            if inc is not None:
+                out.append(_expand_includes(inc,include_fn,depth+1))
+                continue
+        out.append(line)
+    return '\n'.join(out)
+
+def _preprocess_config(text,include_fn=None):
+    text=_expand_includes(text,include_fn)
+    text=re.sub(r'("(?:""|[^"])*")|/\*[\s\S]*?\*/|//[^\n]*',lambda m:m.group(1) or '',text)
+    text=re.sub(r'\\\r?\n',' ',text)
+    macros={'true':'1','false':'0'}
+    lines=[]
+    for line in text.splitlines():
+        s=line.strip()
+        if s.startswith('#'):
+            m=re.match(r'^#\s*define\s+([A-Za-z_]\w*)\s+(.+)$',s)
+            if m and '(' not in s[:m.end(1)+1]:
+                macros[m.group(1)]=m.group(2).strip()
+            continue
+        lines.append(line)
+    out='\n'.join(lines)
+    if macros:
+        pat=re.compile(r'\b('+'|'.join(re.escape(k) for k in sorted(macros,key=len,reverse=True))+r')\b')
+        for _ in range(3):
+            out=pat.sub(lambda m:macros[m.group(1)],out)
+    return out
+
+def _eval_simple_num(expr):
+    if re.fullmatch(r'[0-9eE.+\-*/()\s]+',expr):
+        try:
+            v=eval(expr,{'__builtins__':{}},{})
+            if isinstance(v,(int,float)) and math.isfinite(v):return v
+        except Exception:pass
+    return expr
+
+def text_sqm(blob,config=False,include=None):
+    if config:
+        try:raw_text=blob.decode('utf-8-sig',errors='strict')
+        except UnicodeDecodeError:raw_text=blob.decode('cp1251',errors='replace')
+        text=_preprocess_config(raw_text,include)
+    else:
+        text=blob.decode('utf-8-sig',errors='strict')
+    tokens=[m.group() for m in TOKEN.finditer(text) if not m.group().isspace() and not m.group().startswith(('//','/*'))];i=0;nodes=0
+    max_tokens=12000000 if config else 3000000
+    max_nodes=5000000 if config else 500000
+    if len(tokens)>max_tokens:raise InvalidMission('sqm-size')
     def take(expect=None):
         nonlocal i
         if i>=len(tokens):raise InvalidMission('sqm-eof')
         t=tokens[i];i+=1
         if expect is not None and t!=expect:raise InvalidMission('sqm-token')
         return t
-    def val(depth=0):
+    def val(depth=0,stop=(';',)):
+        nonlocal i
         if depth>64:raise InvalidMission('sqm-depth')
         t=take()
         if t=='{':
             a=[]
-            while tokens[i]!='}':
-                a.append(val(depth+1))
-                if tokens[i]==',':take(',')
-                elif tokens[i]!='}':raise InvalidMission('sqm-array')
+            while i<len(tokens) and tokens[i]!='}':
+                if config and tokens[i]==',':take(',');continue
+                a.append(val(depth+1,(',','}')))
+                if i<len(tokens) and tokens[i]==',':take(',')
+                elif not config and tokens[i]!='}':raise InvalidMission('sqm-array')
             take('}');return a
+        if config:
+            parts=[t]
+            while i<len(tokens) and tokens[i] not in stop:
+                if tokens[i]=='{':
+                    depth_b=0
+                    while i<len(tokens):
+                        tok=take();parts.append(tok)
+                        if tok=='{':depth_b+=1
+                        elif tok=='}':
+                            depth_b-=1
+                            if depth_b<=0:break
+                else:parts.append(take())
+            if len(parts)==1:
+                if t.startswith('"'):return t[1:-1].replace('""','"')
+                if t.lower() in ('true','false'):return t.lower()=='true'
+                try:
+                    v=float(t) if any(s in t.lower() for s in ('.','e')) else int(t)
+                    if math.isfinite(v):return v
+                except ValueError:pass
+                return t
+            if all(p.startswith('"') for p in parts):
+                return ''.join(p[1:-1].replace('""','"') for p in parts)
+            return _eval_simple_num(' '.join(parts))
         if t.startswith('"'):return t[1:-1].replace('""','"')
         if t.lower() in ('true','false'):return t.lower()=='true'
         try:
@@ -142,24 +224,56 @@ def text_sqm(blob,config=False):
             return v
         except ValueError:raise InvalidMission('sqm-expression')
     def block(depth=0,closed=False):
-        nonlocal nodes
+        nonlocal i,nodes
         if depth>64:raise InvalidMission('sqm-depth')
         result={}
         while i<len(tokens) and tokens[i]!='}':
             nodes+=1
-            if nodes>500000:raise InvalidMission('sqm-nodes')
+            if nodes>max_nodes:raise InvalidMission('sqm-nodes')
+            if config and tokens[i]==';':take(';');continue
             name=take()
+            if config and name=='enum':
+                while i<len(tokens) and tokens[i]!='{':take()
+                if i<len(tokens) and tokens[i]=='{':
+                    take('{');d=1
+                    while i<len(tokens) and d>0:
+                        tok=take()
+                        if tok=='{':d+=1
+                        elif tok=='}':d-=1
+                if i<len(tokens) and tokens[i]==';':take(';')
+                continue
             if name=='class':
                 name=take();inherit=''
                 if tokens[i]==':':take(':');inherit=take()
                 if tokens[i]==';':take(';');result[name]={'__inherit':inherit,**({'__external':True} if config else {})};continue
-                take('{');result[name]=block(depth+1,True);result[name]['__inherit']=inherit;take(';')
+                take('{');result[name]=block(depth+1,True);result[name]['__inherit']=inherit
+                if config:
+                    if i<len(tokens) and tokens[i]==';':take(';')
+                else:take(';')
             elif config and name=='delete':
                 name=take();take(';');result[name]={'__delete':True}
+            elif config and i<len(tokens) and tokens[i]=='(':
+                take('(');d=1
+                while i<len(tokens) and d>0:
+                    tok=take()
+                    if tok=='(':d+=1
+                    elif tok==')':d-=1
+                if i<len(tokens) and tokens[i]==';':take(';')
             else:
-                if tokens[i]=='[':take('[');take(']')
-                take('=');result[name]=val();take(';')
-        if closed:take('}')
+                append_arr=False
+                if i<len(tokens) and tokens[i]=='[':
+                    take('[');take(']')
+                    if config and i+1<len(tokens) and tokens[i]=='+' and tokens[i+1]=='=':
+                        take('+');append_arr=True
+                take('=');v=val(0,(';',))
+                if append_arr and isinstance(result.get(name),list) and isinstance(v,list):result[name]=result[name]+v
+                else:result[name]=v
+                if config:
+                    if i<len(tokens) and tokens[i]==';':take(';')
+                else:take(';')
+        if closed:
+            if config and i>=len(tokens):pass
+            else:take('}')
         return result
     try:return block()
     except (IndexError,RecursionError) as e:raise InvalidMission('sqm-malformed') from e

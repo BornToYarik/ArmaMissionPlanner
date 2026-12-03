@@ -1,6 +1,5 @@
 (()=>{
  const token=__TOKEN__,site=__SITE__,control=__CONTROL__,origin=new URL(site).origin;
- const frame=document.createElement('iframe');frame.src=site+'local-assets.html';frame.hidden=true;
  let ready=false,busy=false;
  const pending=new Map(),headers={'X-WOG-Local':token};
  const nativeFetch=window.fetch.bind(window);
@@ -13,7 +12,9 @@
    return nativeFetch(input,{...options,signal:AbortSignal.timeout(300000)});
   }
  };
- const notice=document.createElement('div');notice.style.cssText='position:fixed;bottom:6px;left:8px;z-index:99999;background:#18252ee8;color:#eee;padding:5px 9px;font:12px Arial;display:none';
+ if(window!==window.top)return;
+ const frame=document.createElement('iframe');frame.src=site+'local-assets.html';frame.hidden=true;
+ const notice=document.createElement('div');notice.style.cssText='position:fixed;bottom:10px;right:14px;z-index:99999;background:#0f172ae8;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:5px 10px;font:12px system-ui,Segoe UI,Arial,sans-serif;pointer-events:none;box-shadow:0 4px 12px rgba(0,0,0,.4);display:none';
  // Start before module top-level await; DOMContentLoaded waits for the map itself.
  document.documentElement.append(frame,notice);
  addEventListener('message',async e=>{

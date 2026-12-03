@@ -19,10 +19,13 @@ import {segmentClear} from './navigation-obstacles.mjs';
 import {viewHeight,observerPoint} from './visibility-volume.mjs';
 import {profiles,groupProfiles,embark,distance,travelTime,cell,point} from './core.mjs';
 import {loadPreparedHistory,recordedPosition,heatmap} from './history.mjs';
-import {RulerGesture,labelSelection,selectIds} from './interactions.mjs';
+import {MultiRulerGesture,RadiusCircleGesture,formatAzimuth,formatDistance,labelSelection,selectIds} from './interactions.mjs';
 const $=id=>document.getElementById(id),status=text=>$('status').textContent=text;
 let scene,mission,mode='select',selected=new Set(),draft=null,busy=false,serial=0,worker,request=0;
 const routes=[],observations=[],histories=[],pending=new Map();
+let rangeCircles=[];
+const ruler=new MultiRulerGesture(),circleGesture=new RadiusCircleGesture();
+
 const sceneTools=document.createElement('div');sceneTools.id='sceneTools';sceneTools.append($('modes'));
 const panelToggle=document.createElement('button');panelToggle.textContent='Настройки и история';panelToggle.setAttribute('aria-expanded','false');
 panelToggle.onclick=()=>{const open=$('app').classList.toggle('panel-open');panelToggle.setAttribute('aria-expanded',String(open));};
@@ -44,11 +47,68 @@ function contextMenu(p,ids=[]){
   if(ids.length)actions.push(['Приблизить к выбранным',()=>scene.focus(p,35)]);
   if(ids.some(id=>scene.units.find(u=>u.id===id)?.carrier!=null))actions.push(['Высадить выбранных',disembarkSelected]);
   actions.push(['Поставить метку',()=>changePlanMarker({x:p[0],y:p[1]})]);
-  actions.push(['Обзор пехоты · 1,7 м',()=>addObservation(p,1.7)],['Обзор техники · 2,3 м',()=>addObservation(p,2.3)],['Измерить отсюда',()=>{setMode('ruler');ruler.reset();ruler.click(p);scene.ruler(p);}]);
+  actions.push(
+    ['Обзор пехоты · 1,7 м',()=>addObservation(p,1.7)],
+    ['Обзор техники · 2,3 м',()=>addObservation(p,2.3)],
+    ['Измерить отсюда (линейка)',()=>{setMode('ruler');ruler.reset();scene.multiRuler(ruler.click(p));}],
+    ['Круг радиуса отсюда',()=>{setMode('circle');circleGesture.reset();const r=circleGesture.click(p,Number($('circleFixedRadius')?.value)||0);if(r.committed)commitCircle(r.committed);else scene.drawCircles(rangeCircles,r.preview);}]
+  );
   for(const [title,action]of actions){const b=document.createElement('button');b.textContent=title;b.onclick=()=>task(async()=>{menu.hidden=true;await action();});contextActions.append(b);}placeMenu(p,ids.length?()=>scene.units.find(u=>u.id===ids[0])?.point||p:null);
 }
-addEventListener('keydown',e=>{if(e.key==='Escape'){scene?.cancelMarkerDrag?.();menu.hidden=true;clearDraft();}});
-function setMode(value){if(value==='ruler'&&mode!=='ruler')ruler.reset();if(value!=='ruler')scene?.ruler(null);mode=value;for(const b of document.querySelectorAll('[data-mode]'))b.classList.toggle('active',b.dataset.mode===value);$('hint').textContent=({select:'Выбор — модель или метка; рамка — несколько бойцов. ПКМ на точке открывает действия, перетаскивание ПКМ вращает камеру.',route:'Укажите положение выбранных бойцов на следующей точке.',visibility:'Нажмите на позицию для оценки обзора после загрузки сцены.',eye:'Нажмите на поверхность: камера на высоте глаз / прицела.',ruler:'Первый щелчок — начало. Двигайте мышь: расстояние меняется на линии. Второй щелчок — закрепить.',manual:'ЛКМ — точка пути · ПКМ — отменить последнюю · Esc — отменить. Завершение: клик в круг 5 м вокруг цели.'})[value];}
+
+addEventListener('keydown',e=>{
+  if(e.target?.closest?.('input,select,textarea'))return;
+  if(e.key==='Escape'){
+    scene?.cancelMarkerDrag?.();menu.hidden=true;
+    if(mode==='ruler'){scene?.multiRuler(ruler.reset());status('Линейка очищена.');return;}
+    if(mode==='circle'){circleGesture.reset();scene?.drawCircles(rangeCircles,null);return;}
+    clearDraft();return;
+  }
+  if(mode==='ruler'&&e.key==='Backspace'){e.preventDefault();scene?.multiRuler(ruler.undo());return;}
+  if(mode==='ruler'&&e.key==='Enter'){e.preventDefault();const st=ruler.finish();scene?.multiRuler(st);status(`Измерение зафиксировано: ${formatDistance(st.total2d)} (${st.segments.length} отр.).`);}
+});
+
+function setMode(value){
+  if(value!=='ruler'&&mode==='ruler'&&!ruler.finished){ruler.finish();scene?.multiRuler(ruler.state());}
+  if(value!=='circle'){circleGesture.reset();scene?.drawCircles(rangeCircles,null);}
+  if($('circleBar'))$('circleBar').hidden=value!=='circle';
+  mode=value;for(const b of document.querySelectorAll('[data-mode]'))b.classList.toggle('active',b.dataset.mode===value);
+  $('hint').textContent=({
+    select:'Выбор — модель или метка; рамка — несколько бойцов. ПКМ на точке открывает действия, перетаскивание ПКМ вращает камеру.',
+    route:'Укажите положение выбранных бойцов на следующей точке.',
+    visibility:'Нажмите на позицию для оценки обзора после загрузки сцены.',
+    eye:'Нажмите на поверхность: камера на высоте глаз / прицела.',
+    ruler:'ЛКМ — точки ломаной (показываются длина, азимут и Δh каждого отрезка + общая сумма). ПКМ / Backspace — убрать последнюю точку. Enter / 2×ЛКМ — завершить. Esc — сброс.',
+    circle:'ЛКМ — центр круга, второй ЛКМ — радиус (или задайте точный радиус в метрах в панели сверху). Esc — отменить рисование.',
+    manual:'ЛКМ — точка пути · ПКМ — отменить последнюю · Esc — отменить. Завершение: клик в круг 5 м вокруг цели.'
+  })[value];
+}
+
+function syncCirclesToParent(){
+  renderCircleList();
+  scene?.drawCircles(rangeCircles,null);
+  parent.postMessage({type:'planning-circles-edited',circles:rangeCircles},location.origin);
+  queueSnapshot();
+}
+
+function commitCircle(c){
+  rangeCircles=[...rangeCircles,{id:crypto.randomUUID(),x:Math.round(c.x*10)/10,y:Math.round(c.y*10)/10,radius:Math.round(c.radius*10)/10,color:'#60a5fa'}];
+  syncCirclesToParent();
+  status(`Добавлен круг радиусом ${formatDistance(c.radius)} (Ø ${formatDistance(c.radius*2)}).`);
+}
+
+function renderCircleList(){
+  const root=$('circleList');if(!root)return;
+  root.replaceChildren();
+  for(const c of rangeCircles){
+    const row=document.createElement('div');row.className='smallrow';
+    row.textContent=`Круг [${Math.round(c.x)}, ${Math.round(c.y)}] · R=${formatDistance(c.radius)} `;
+    const focusBtn=document.createElement('button');focusBtn.textContent='К точке';focusBtn.onclick=()=>scene?.focus([c.x,c.y,scene.height(c.x,c.y)||0],Math.max(120,c.radius*2.2));
+    const delBtn=document.createElement('button');delBtn.textContent='✕';delBtn.onclick=()=>{rangeCircles=rangeCircles.filter(x=>x.id!==c.id);syncCirclesToParent();};
+    row.append(focusBtn,delBtn);root.append(row);
+  }
+}
+
 async function task(fn){if(busy)return;busy=true;try{await fn();}catch(e){status(e.message);console.error(e);}finally{busy=false;queueSnapshot();setTimeout(drainCommands,0);}}
 function calculate(type,data){const id=++request;return new Promise((resolve,reject)=>{pending.set(id,{resolve,reject});worker.postMessage({id,type,...data});});}
 function selectionChanged(){queueSnapshot();scene.selectedIds=[...selected];scene.labelsDirty=true;refreshRoutes();routeRows();$('selected').textContent=selected.size?`Выбрано: ${selected.size}`:'Никто не выбран';const first=scene.units.find(u=>selected.has(u.id));if(first){const p=first.speedProfile||profiles[first.mobility];$('unitParameters').textContent=`${p.name} · ${first.parameterSource}. ${first.mobility==='static'?'':`По дороге до ${(p.road*3.6).toFixed(0)} км/ч; вне дорог ≈ ${(p.offroad*3.6).toFixed(0)} км/ч.`} ${first.capacity!=null?`Всего мест: ${first.capacity}.`:'Вместимость пока не подтверждена.'}`;}}
@@ -76,35 +136,51 @@ async function acceptRoute(kind){if(!draft)throw Error('Сначала укаж�
     else if(kind==='none')result={points:[end],seconds:null};
     else if(kind==='manual'){
       const coarse=[draft.from[i],...draft.manual.map(p=>[p[0]+dx,p[1]+dy,p[2]]),end];
-      // A nearby blocked grid node must not reject a free, explicitly drawn path.
       const path=sampleManualPath(coarse,{step:grid.step,height:(x,y)=>scene.height(x,y),clear:(a,b)=>segmentClear(grid,a,b),inside:p=>cell(grid,p)>=0});result={points:path,seconds:travelTime(path,groupProfiles([u],scene.units),(a,b)=>grid.roads[cell(grid,a)]&&grid.roads[cell(grid,b)])};
     }else result=await calculate('route',{from:draft.from[i],to:end,profiles:groupProfiles([u],scene.units),mode:kind});
     if(result.seconds!=null&&!Number.isFinite(result.seconds))throw Error('Маршрут слишком крутой для выбранного типа движения');
     segments.push({id:u.id,from:[...draft.from[i]],mode:kind,members:scene.units.filter(r=>r.carrier===u.id).map(r=>r.id),...result});seconds=Math.max(seconds,result.seconds||0);
   }
-  // Commit only after every participant has a usable path.
   const id=++serial;for(const segment of segments){const u=scene.units.find(u=>u.id===segment.id);u.point=[...segment.points.at(-1)];u.angles=[0,routeHeading(segment,u.angles?.[1]||0),0];scene.updateActor(u);for(const rider of scene.units.filter(r=>r.carrier===u.id)){rider.point=[...u.point];scene.updateActor(rider);}}
   const route={id,name:'Точка '+id,units:us.map(u=>u.id),segments,seconds:kind==='none'?null:seconds};routes.push(route);mountRoute(route);scene.overlay('manual',null);clearManualGoal();routeRows();$('routeOptions').hidden=true;$('acceptManual').hidden=true;contextActions.replaceChildren();placeMenu(segments[0].points.at(-1));$('routeNext').hidden=false;$('routeState').textContent='Участок принят. Будет следующая точка?';draft=null;setMode('select');status('Каждый выбранный юнит получил свою точку. Выберите часть группы, чтобы продолжить отдельной ветвью.');
 }
-const ruler=new RulerGesture();
-async function clickPoint(p){if(!p)return;if(mode==='route')return startRoute(p);if(mode==='manual')return manualPoint(p);
+
+async function clickPoint(p){
+  if(!p)return;
+  if(mode==='route')return startRoute(p);
+  if(mode==='manual')return manualPoint(p);
   if(mode==='eye'){scene.eye(p,1.7);return;}
-  if(mode==='ruler'){const [a,b]=ruler.click(p);scene.ruler(a,b);if(b)status(`По горизонтали: ${distance(a,b).toFixed(1)} м · по прямой в 3D: ${Math.hypot(distance(a,b),b[2]-a[2]).toFixed(1)} м. Следующий щелчок начинает новое измерение.`);return;}
+  if(mode==='ruler'){
+    const st=ruler.click(p);scene.multiRuler(st);
+    if(st.segments.length){
+      const last=st.segments.at(-1);
+      status(`Отрезок #${last.index}: ${formatDistance(last.distance2d)} · азимут ${formatAzimuth(last.azimuth,scene.lang)} · всего: ${formatDistance(st.total2d)} (3D: ${formatDistance(st.total3d)}). ПКМ — отменить точку, 2×ЛКМ / Enter — завершить.`);
+    } else status('Начальная точка линейки установлена. Укажите следующую точку.');
+    return;
+  }
+  if(mode==='circle'){
+    const fixed=Math.max(0,Number($('circleFixedRadius')?.value)||0);
+    const {committed,preview}=circleGesture.click(p,fixed);
+    if(committed)commitCircle(committed);
+    else{scene.drawCircles(rangeCircles,preview);status('Центр круга установлен. Двигайте мышь и нажмите ЛКМ для фиксации радиуса.');}
+    return;
+  }
 }
+
 const observationTitle=o=>'Обзор '+o.id+' · '+(o.eye===2.3?'техника · 2,3 м':'пехота · 1,7 м');
 function markObservation(o){const title=observationTitle(o);scene.waypoint('view:'+o.id,observerPoint(o.point,o.eye,(x,y)=>scene.surfaceHeight(x,y)),title,()=>scene.eye(o.point,o.eye));const waypoint=scene.waypoints.get('view:'+o.id);waypoint.observerHeight=o.eye;waypoint.surfacePoint=[...o.point];const el=waypoint.el;el.classList.add('observation-marker');el.style.borderColor=o.palette[0];el.style.color=o.palette[0];el.innerHTML=observationIcon(o.eye);const caption=document.createElement('span');caption.textContent='№ '+o.id+' · '+(o.eye===2.3?'2,3':'1,7')+' м';el.append(caption);el.setAttribute('aria-label',title);el.title=title+' · перетащить — переместить; ПКМ — удалить';el.classList.toggle('inactive',!o.enabled);}
 async function addObservation(p,eye){
  const o={id:++serial,point:p,eye:viewHeight(eye),radius:mission.wmtSettings?.viewDistance||3000,enabled:true,token:{cancelled:false},palette:viewPalette(serial)};
  status('Проверяю объёмную видимость по загруженной сцене…');const r=await scene.visibility(p,o.eye,o.radius,o.token);if(!r)return;
  for(const old of observations.filter(v=>v.enabled).slice(0,Math.max(0,observations.filter(v=>v.enabled).length-3))){old.enabled=false;scene.viewshed.toggle(old.id,false);markObservation(old);}
- observations.push(o);scene.viewshed.set(o.id,r,o.palette);markObservation(o);observationRows();status('Проекция обзора нанесена на рельеф: '+(o.eye===2.3?'2,3':'1,7')+' м над поверхностью. Закрашена только видимая земля; закрытые и незагруженные области без заливки.');
+ observations.push(o);scene.viewshed.set(o.id,r,o.palette);markObservation(o);observationRows();status('Проекция обзора нанесена на рельеф: '+(o.eye===2.3?'2,3':'1,7')+' м над поверхностью.');
 }
 async function toggleObservation(o){if(!o.enabled){const result=await scene.visibility(o.point,o.eye,o.radius,o.token);if(!result)return;const active=observations.filter(v=>v.enabled&&v!==o);for(const old of active.slice(0,Math.max(0,active.length-3))){old.enabled=false;scene.viewshed.remove(old.id);markObservation(old);}scene.viewshed.set(o.id,result,o.palette);o.enabled=true;}else{o.enabled=false;scene.viewshed.remove(o.id);}markObservation(o);observationRows();}
 function observationRows(){scene.sightAreas=observations.filter(o=>o.enabled).map(o=>({point:o.point,radius:o.radius}));const root=$('observations');root.replaceChildren();for(const o of observations){const row=document.createElement('div');row.className='smallrow';row.style.borderLeft='4px solid '+o.palette[0];row.textContent=observationTitle(o)+' · '+o.radius+' м ';
  const toggle=document.createElement('button');toggle.textContent=o.enabled?'Скрыть':'Показать';toggle.onclick=()=>task(()=>toggleObservation(o));
  const eye=document.createElement('button');eye.textContent='С позиции';eye.onclick=()=>scene.eye(o.point,o.eye);const del=document.createElement('button');del.textContent='Удалить';del.onclick=()=>removeObservation(o);row.append(toggle,eye,del);root.append(row);}}
 
-function removeObservation(o){o.token.cancelled=true;scene.viewshed.remove(o.id);scene.removeWaypoint('view:'+o.id);observations.splice(observations.indexOf(o),1);observationRows();menu.hidden=true;}
+function removeObservation(o){o.token.cancelled=true;scene.viewshed.remove(o.id);scene.removeWaypoint('view:'+o.id);observations.splice(observations.indexOf(o),1);observationRows();menu.hidden=true;queueSnapshot();}
 function actionMenu(p,actions,title='',anchor=null){contextActions.replaceChildren();$('routeOptions').hidden=true;$('routeNext').hidden=true;if(title){const h=document.createElement('b');h.textContent=title;contextActions.append(h);}for(const [label,fn]of actions){const b=document.createElement('button');b.textContent=label;b.onclick=()=>task(async()=>{menu.hidden=true;await fn();});contextActions.append(b);}placeMenu(p,anchor);}
 let previewTimer=null,previewRequest=null,previewGeneration=0,previewBusy=false;
 function previewObservation(key,p){if(!key.startsWith('view:'))return;scene.draggingSight=true;previewRequest={key,p:[...p]};if(previewTimer||previewBusy)return;previewTimer=requestAnimationFrame(async()=>{previewTimer=null;const request=previewRequest,generation=previewGeneration,o=observations.find(o=>'view:'+o.id===request.key);if(!o?.enabled)return;previewBusy=true;try{const result=await scene.visibility(request.p,o.eye,o.radius,{get cancelled(){return generation!==previewGeneration||request!==previewRequest;}},true);if(generation!==previewGeneration||request!==previewRequest){result?.target.dispose();result?.nearTarget?.dispose();return;}if(result)scene.viewshed.set(o.id,result,o.palette);}catch(e){console.warn(e);}finally{previewBusy=false;if(generation===previewGeneration&&previewRequest&&request!==previewRequest)previewObservation(previewRequest.key,previewRequest.p);}});}
@@ -112,7 +188,7 @@ function endPreview(restore){scene.draggingSight=false;previewGeneration++;cance
 function markerContext(key){const w=scene.waypoints.get(key);if(!w)return;if(key.startsWith('plan-marker:')){const m=planMarkers.find(m=>'plan-marker:'+m.id===key);if(m)actionMenu(w.p,[['Изменить метку',()=>changePlanMarker(m)],['Удалить метку',()=>moveMarker(key,null)]]);return;}if(key.startsWith('view:')){const o=observations.find(o=>'view:'+o.id===key);if(o)actionMenu(w.p,[['Смотреть из этой точки',()=>scene.eye(o.point,o.eye)],[o.enabled?'Скрыть обзор':'Показать обзор',()=>toggleObservation(o)],['Пересчитать обзор',()=>moveMarker(key,o.point)],['Удалить обзор',()=>removeObservation(o)]],observationTitle(o));}else actionMenu(w.p,[['Удалить вейпоинт',()=>moveMarker(key,null)]],'Вейпоинт');}
 async function moveMarker(key,p){
  if(key.startsWith('plan-marker:')){const m=planMarkers.find(m=>'plan-marker:'+m.id===key);if(!m)return;if(!p)planMarkers=planMarkers.filter(x=>x!==m);else{const dx=p[0]-m.x,dy=p[1]-m.y;m.polyCoords=(m.polyCoords||[]).map((v,i)=>v+(i%2?dy:dx));m.x=p[0];m.y=p[1];}sendPlanMarkers();return;}
- if(key.startsWith('view:')){const o=observations.find(o=>'view:'+o.id===key);if(!o)return;status('Пересчитываю обзор с новой позиции…');const result=await scene.visibility(p,o.eye,o.radius,o.token);if(!result)return;o.point=[...p];scene.viewshed.set(o.id,result,o.palette);scene.viewshed.toggle(o.id,o.enabled);markObservation(o);observationRows();status('Обзор обновлён. Цветом отмечена только видимая поверхность.');return;}
+ if(key.startsWith('view:')){const o=observations.find(o=>'view:'+o.id===key);if(!o)return;status('Пересчитываю обзор с новой позиции…');const result=await scene.visibility(p,o.eye,o.radius,o.token);if(!result)return;o.point=[...p];scene.viewshed.set(o.id,result,o.palette);scene.viewshed.toggle(o.id,o.enabled);markObservation(o);observationRows();status('Обзор обновлён.');return;}
  const [kind,rid,uid]=key.split(':'),r=routes.find(r=>String(r.id)===rid);if(!r)return;
  const ids=kind==='routegroup'?[...(scene.waypoints.get(key)?.members||[])]:[scene.units.find(u=>String(u.id)===uid)?.id],segments=r.segments.filter(s=>ids.includes(s.id));if(!segments.length)return;
  const center=segments.reduce((a,s)=>a.map((v,i)=>v+s.points.at(-1)[i]/segments.length),[0,0,0]),ends=routes.flatMap(r=>r.segments.filter(s=>ids.includes(s.id)).flatMap(s=>[s.from||s.points[0],s.points.at(-1)]));if(p)ends.push(p);const pad=600;
@@ -142,8 +218,58 @@ let assignments={},planMarkers=[],markerCatalog=[],colorCatalog=[];
 function sendPlanMarkers(){refreshPlanMarkers();parent.postMessage({type:'planning-markers-edited',markers:planMarkers},location.origin);}
 async function changePlanMarker(m){const screen=scene.vec([m.x,m.y,scene.height(m.x,m.y)]).project(scene.camera),rect=$('view').getBoundingClientRect(),anchor=[rect.left+(screen.x+1)*rect.width/2,rect.top+(1-screen.y)*rect.height/2];const next=await editPlanMarker(m,markerCatalog,colorCatalog,{anchor});if(!next)return;const i=planMarkers.findIndex(m=>m.id===next.id);if(i<0)planMarkers.push(next);else planMarkers[i]=next;sendPlanMarkers();}
 function refreshPlanMarkers(){if(scene?.ready)scene.planMarkers(planMarkers,markerCatalog,(p,m)=>m.id.startsWith('mission:')?contextMenu(p):changePlanMarker(m));}
+
+function buildSaved3dState(){
+  if(!scene?.ready)return null;
+  return {
+    format:'wog-planning-1',
+    mission:identity(),
+    units:scene.units.map(({id,point,carrier,mobility,speedProfile,angles})=>({id,point,carrier,mobility,speedProfile,angles})),
+    routes,
+    observations:observations.map(({id,point,eye,radius,enabled,palette})=>({id,point,eye,radius,enabled,palette})),
+    rangeCircles
+  };
+}
+
+async function applySaved3dState(d,{skipIdentityCheck=false}={}){
+  if(!scene?.ready||!d)return;
+  if(!skipIdentityCheck&&(d.format!=='wog-planning-1'||d.mission!==identity()))throw Error('План относится к другой миссии или версии');
+  const valid=p=>Array.isArray(p)&&p.length===3&&p.every(Number.isFinite)&&p[0]>=0&&p[1]>=0&&p[0]<=scene.terrain.worldSize&&p[1]<=scene.terrain.worldSize;
+  if(Array.isArray(d.units)){
+    for(const saved of d.units){
+      if(!valid(saved.point))continue;
+      const u=scene.units.find(u=>u.id===saved.id);
+      if(u){Object.assign(u,saved);scene.updateActor(u);}
+    }
+  }
+  for(const id of [...scene.overlays.keys()])if(/^route(group)?:/.test(id)||id.startsWith('view:'))scene.overlay(id,null);
+  for(const id of [...scene.waypoints.keys()])if(/^route(group)?:/.test(id)||id.startsWith('view:'))scene.removeWaypoint(id);
+  for(const o of observations){o.token.cancelled=true;scene.viewshed.remove(o.id);}
+  if(Array.isArray(d.planMarkers)){planMarkers=d.planMarkers;sendPlanMarkers();}
+  if(Array.isArray(d.rangeCircles)){rangeCircles=d.rangeCircles;renderCircleList();scene.drawCircles(rangeCircles,null);}
+  if(Array.isArray(d.routes)){
+    routes.splice(0,routes.length,...d.routes.filter(r=>Array.isArray(r.segments)&&r.segments.every(s=>Array.isArray(s.points)&&s.points.every(valid))));
+    for(const r of routes)mountRoute(r);
+    if(routes.length)serial=Math.max(serial,...routes.map(r=>r.id||0));
+  }
+  observations.length=0;updateSide();routeRows();observationRows();
+  status('План восстановлен. Видимость сохранённых позиций пересчитывается…');
+  for(const o of d.observations||[]){
+    if(!valid(o.point))continue;
+    o.eye=viewHeight(o.eye);
+    const r=await scene.visibility(o.point,o.eye,o.radius,{cancelled:false});
+    if(r){
+      o.token={cancelled:false};o.palette=Array.isArray(o.palette)?o.palette:viewPalette(o.id);
+      o.enabled=o.enabled!==false;observations.push(o);serial=Math.max(serial,o.id||0);
+      scene.viewshed.set(o.id,r,o.palette);scene.viewshed.toggle(o.id,o.enabled);markObservation(o);
+    }
+  }
+  observationRows();queueSnapshot();
+}
+
 async function boot(data){if(scene)return;mission=data;scene=new PlanningScene($('view'),status);worker=new Worker('/planner/worker.mjs',{type:'module'});worker.onmessage=({data:m})=>{const p=pending.get(m.id);if(!p)return;pending.delete(m.id);m.error?p.reject(Error(m.error)):p.resolve(m.result??m.ok);};worker.onerror=e=>{for(const p of pending.values())p.reject(Error(e.message));pending.clear();};
-  await scene.load(data);if(new URLSearchParams(location.search).has('visibilityAudit'))import('/visibility-eye-audit.mjs').then(m=>m.installAudit(scene,observations,addObservation)).catch(console.warn);scene.onFrame=updateMenuAnchor;scene.refreshVisibility=()=>{if(busy)return;task(async()=>{const signature=scene.sightSignature;try{for(const o of observations.filter(o=>o.enabled)){const r=await scene.visibility(o.point,o.eye,o.radius,{...o.token,snapshotOnly:true});if(r)scene.viewshed.set(o.id,r,o.palette);}scene.viewshed.suspend(false);scene.visibilityRefreshPending=signature!==scene.sightSignature;}catch(e){scene.visibilityRefreshPending=false;throw e;}});};scene.setAssignments(assignments);refreshPlanMarkers();scene.onSelect=ids=>{selected=selectIds(selected,ids);selectionChanged();};scene.onRosterSide=value=>{$('side').value=value;updateSide();};scene.onRosterSelect=ids=>{if(busy)return;selected=new Set(ids);selectionChanged();};$('viewDistance').textContent=(data.wmtSettings?.viewDistance||3000)+' м (из миссии)';
+  await scene.load(data);if(new URLSearchParams(location.search).has('visibilityAudit'))import('/visibility-eye-audit.mjs').then(m=>m.installAudit(scene,observations,addObservation)).catch(console.warn);scene.onFrame=updateMenuAnchor;scene.refreshVisibility=()=>{if(busy)return;task(async()=>{const signature=scene.sightSignature;try{for(const o of observations.filter(o=>o.enabled)){const r=await scene.visibility(o.point,o.eye,o.radius,{...o.token,snapshotOnly:true});if(r)scene.viewshed.set(o.id,r,o.palette);}scene.viewshed.suspend(false);scene.visibilityRefreshPending=signature!==scene.sightSignature;}catch(e){scene.visibilityRefreshPending=false;throw e;}});};scene.setAssignments(assignments);refreshPlanMarkers();scene.drawCircles(rangeCircles,null);renderCircleList();
+  scene.onSelect=ids=>{selected=selectIds(selected,ids);selectionChanged();};scene.onRosterSide=value=>{$('side').value=value;updateSide();};scene.onRosterSelect=ids=>{if(busy)return;selected=new Set(ids);selectionChanged();};$('viewDistance').textContent=(data.wmtSettings?.viewDistance||3000)+' м (из миссии)';
   const sides=[...new Set(scene.units.map(u=>normalizedSide(u.side)).filter(Boolean))];for(const side of sides)for(const id of ['side','enemySide']){const option=document.createElement('option');option.value=side;option.textContent=side;$(id).append(option);}
   const canvas=scene.renderer.domElement,view=$('view');let down=null,rightDown=null;scene.cancelMarkerDrag=markerGestures(view,scene,{blocked:()=>busy,context:markerContext,preview:previewObservation,endPreview,move:(key,p,original)=>task(async()=>{try{await moveMarker(key,p);}catch(e){const w=scene.waypoints.get(key);if(w)w.p=original;throw e;}})});
   const at=e=>{const target=e.type==='pointerdown'?e.target:(document.elementFromPoint(e.clientX,e.clientY)||e.target),ids=labelSelection(target,scene.units),hit=scene.pick(e);if(ids.length){const label=target.closest('[data-unitid],[data-leader-id]'),primary=label?.dataset.unitid||label?.dataset.leaderId;hit.unit=scene.units.find(u=>String(u.id)===primary)||scene.units.find(u=>u.id===ids[0]);hit.point=hit.unit.point;}return {...hit,ids:ids.length?ids:hit.unit?[hit.unit.id]:[]};};
@@ -151,14 +277,16 @@ async function boot(data){if(scene)return;mission=data;scene=new PlanningScene($
   const clearPointer=()=>{scene.boardingPreview([],null);ghost.hidden=true;down=null;rightDown=null;scene.previewSelectedIds=null;scene.labelsDirty=true;$('selection').style.display='none';view.classList.remove('boarding-drag');for(const el of view.querySelectorAll('.drop-target'))el.classList.remove('drop-target');};
   view.addEventListener('contextmenu',e=>e.preventDefault());
   view.addEventListener('pointerdown',e=>{
-    if(busy||e.target.closest('#sceneMenu,.waypoint-label,#plannerRoster,#eyeControls,#sceneTools'))return;
+    if(busy||e.target.closest('#sceneMenu,.waypoint-label,#plannerRoster,#eyeControls,#sceneTools,#compass3d,#circleBar'))return;
     if(e.button===2){rightDown={x:e.clientX,y:e.clientY,hit:at(e)};return;}
     if(e.button!==0)return;menu.hidden=true;const hit=at(e);down={x:e.clientX,y:e.clientY,hit,shift:e.shiftKey,pointer:e.pointerId};
     canvas.setPointerCapture(e.pointerId);
   });
   view.addEventListener('pointermove',e=>{
-    if(!e.target.closest('#sceneMenu,#sceneTools,.waypoint-label,#plannerRoster,#eyeControls'))scene.cursor(scene.pick(e).point);else scene.cursor(null);
-    if(mode==='ruler'&&!busy&&!e.target.closest('#sceneMenu,#sceneTools')){const p=scene.pick(e).point;if(p)scene.ruler(...ruler.move(p));}
+    const overUi=e.target.closest('#sceneMenu,#sceneTools,.waypoint-label,#plannerRoster,#eyeControls,#compass3d,#circleBar');
+    if(!overUi)scene.cursor(scene.pick(e).point);else scene.cursor(null);
+    if(mode==='ruler'&&!busy&&!overUi){const p=scene.pick(e).point;if(p)scene.multiRuler(ruler.move(p));}
+    if(mode==='circle'&&!busy&&!overUi){const p=scene.pick(e).point;if(p)scene.drawCircles(rangeCircles,circleGesture.move(p));}
     if(!down||mode!=='select')return;
     if(down.hit.ids.length&&!down.shift){
       if(Math.hypot(down.x-e.clientX,down.y-e.clientY)<=7)return;
@@ -170,7 +298,16 @@ async function boot(data){if(scene)return;mission=data;scene=new PlanningScene($
     const r=canvas.getBoundingClientRect(),box=$('selection');box.style.display='block';box.style.left=Math.min(down.x,e.clientX)-r.left+'px';box.style.top=Math.min(down.y,e.clientY)-r.top+'px';box.style.width=Math.abs(down.x-e.clientX)+'px';box.style.height=Math.abs(down.y-e.clientY)+'px';scene.previewSelectedIds=scene.units.filter(u=>{if(!u.mesh.visible||!gameplayObject(u))return false;const v=u.mesh.position.clone().project(scene.camera),x=(v.x*.5+.5)*r.width+r.left,y=(-v.y*.5+.5)*r.height+r.top;return v.z>=-1&&v.z<=1&&x>=Math.min(down.x,e.clientX)&&x<=Math.max(down.x,e.clientX)&&y>=Math.min(down.y,e.clientY)&&y<=Math.max(down.y,e.clientY);}).map(u=>u.id);if(down.shift)scene.previewSelectedIds.push(...selected);scene.labelsDirty=true;
   });
   view.addEventListener('pointerup',e=>{
-    if(e.button===2&&rightDown){const d=rightDown;rightDown=null;if(Math.hypot(e.clientX-d.x,e.clientY-d.y)<5&&!busy){if(mode==='manual'&&draft){draft.manual=undoManualPoint(draft.manual);drawManual();}else if(d.hit.point)contextMenu(d.hit.point,d.hit.ids);}return;}
+    if(e.button===2&&rightDown){
+      const d=rightDown;rightDown=null;
+      if(Math.hypot(e.clientX-d.x,e.clientY-d.y)<5&&!busy){
+        if(mode==='manual'&&draft){draft.manual=undoManualPoint(draft.manual);drawManual();}
+        else if(mode==='ruler'&&ruler.points.length){scene.multiRuler(ruler.undo());}
+        else if(mode==='circle'&&circleGesture.center){circleGesture.reset();scene.drawCircles(rangeCircles,null);}
+        else if(d.hit.point)contextMenu(d.hit.point,d.hit.ids);
+      }
+      return;
+    }
     if(!down||e.button!==0)return;const d=down,hit=at(e),drag=Math.hypot(d.x-e.clientX,d.y-e.clientY)>7;clearPointer();
     task(async()=>{
       if(mode!=='select'){await clickPoint(hit.point);return;}
@@ -189,14 +326,41 @@ async function boot(data){if(scene)return;mission=data;scene=new PlanningScene($
     });
   });
   view.addEventListener('pointercancel',clearPointer);
-  // Pointer selection owns clicks; avoid the replay label's detail callback
-  // resetting multi-selection after a drag or Shift-click. Keyboard stays usable.
   view.addEventListener('click',e=>{if(e.detail&&e.target.closest('#labels button')){e.preventDefault();e.stopPropagation();}},true);
-  view.addEventListener('dblclick',e=>{if(mode!=='select'||e.target.closest('#sceneMenu,#sceneTools,.waypoint-label,#plannerRoster,#eyeControls'))return;const u=at(e).unit;if(u?.groupId!=null){selected=new Set(scene.units.filter(v=>v.groupId===u.groupId&&v.side===u.side).map(v=>v.id));selectionChanged();}});
+  view.addEventListener('dblclick',e=>{
+    if(e.target.closest('#sceneMenu,#sceneTools,.waypoint-label,#plannerRoster,#eyeControls,#compass3d,#circleBar'))return;
+    if(mode==='ruler'){const st=ruler.finish();scene.multiRuler(st);status(`Ломаная завершена: ${formatDistance(st.total2d)} (${st.segments.length} отр.). Следующий клик начнёт новую.`);return;}
+    if(mode!=='select')return;
+    const u=at(e).unit;if(u?.groupId!=null){selected=new Set(scene.units.filter(v=>v.groupId===u.groupId&&v.side===u.side).map(v=>v.id));selectionChanged();}
+  });
   setMode('select');parent.postMessage({type:'planning-ready'},location.origin);queueSnapshot();setTimeout(drainCommands,0);
 }
-window.addEventListener('message',e=>{if(e.origin!==location.origin||e.source!==parent)return;if(e.data?.type==='planning-mission'){assignments=e.data.assignments||{};planMarkers=e.data.markers||[];markerCatalog=e.data.markerCatalog||[];colorCatalog=e.data.colorCatalog||[];task(()=>boot(e.data.mission));}else if(e.data?.type==='planning-assignments'){assignments=e.data.assignments||{};scene?.setAssignments(assignments);queueSnapshot();}else if(e.data?.type==='planning-markers'){planMarkers=e.data.markers||[];markerCatalog=e.data.markerCatalog||[];colorCatalog=e.data.colorCatalog||[];refreshPlanMarkers();}else if(e.data?.type==='planning-command'){commands.push(e.data.command);drainCommands();}});
+
+window.addEventListener('message',e=>{
+  if(e.origin!==location.origin||e.source!==parent)return;
+  if(e.data?.type==='planning-mission'){
+    assignments=e.data.assignments||{};planMarkers=e.data.markers||[];rangeCircles=e.data.circles||[];
+    markerCatalog=e.data.markerCatalog||[];colorCatalog=e.data.colorCatalog||[];
+    task(()=>boot(e.data.mission));
+  }else if(e.data?.type==='planning-assignments'){
+    assignments=e.data.assignments||{};scene?.setAssignments(assignments);queueSnapshot();
+  }else if(e.data?.type==='planning-markers'){
+    planMarkers=e.data.markers||[];markerCatalog=e.data.markerCatalog||[];colorCatalog=e.data.colorCatalog||[];refreshPlanMarkers();
+  }else if(e.data?.type==='planning-circles'){
+    rangeCircles=e.data.circles||[];renderCircleList();scene?.drawCircles(rangeCircles,null);
+  }else if(e.data?.type==='planning-command'){
+    commands.push(e.data.command);drainCommands();
+  }
+});
+
 for(const b of document.querySelectorAll('[data-mode]'))b.onclick=()=>{if(!scene?.ready||busy)return;setMode(b.dataset.mode);};
+$('compass3d').onclick=()=>scene?.orientNorth();
+$('resetRuler3d').onclick=()=>{scene?.multiRuler(ruler.reset());status('Линейка сброшена.');};
+$('clearCircles').onclick=()=>{rangeCircles=[];circleGesture.reset();syncCirclesToParent();status('Круги радиуса очищены.');};
+$('toggleMapNames3d').onchange=e=>{if(scene){scene.showMapNames=e.target.checked;scene.lastLocUpdate=0;}};
+$('toggleMapSymbols3d').onchange=e=>{if(scene){scene.showMapSymbols=e.target.checked;scene.lastLocUpdate=0;}};
+if($('toggleDeformer3d'))$('toggleDeformer3d').onchange=e=>scene?.setDeformerHighlight(e.target.checked);
+
 $('side').onchange=()=>updateSide();$('roadRoute').onclick=()=>task(()=>acceptRoute('road'));$('freeRoute').onclick=()=>task(()=>acceptRoute('free'));$('noRoute').onclick=()=>task(()=>acceptRoute('none'));
 $('manualRoute').onclick=()=>{if(!draft)return;menu.hidden=true;setMode('manual');$('routeOptions').hidden=true;$('acceptManual').hidden=true;
  const p=draft.target,circle=Array.from({length:73},(_,i)=>{const a=i*Math.PI/36,x=p[0]+Math.cos(a)*manualGoalRadius,y=p[1]+Math.sin(a)*manualGoalRadius;return [x,y,scene.height(x,y)];});scene.line('manual-goal',circle,0xffdd6b);
@@ -211,7 +375,7 @@ $('enemyReach').onclick=()=>task(async()=>{
  if(!us.length)throw Error('У этой стороны нет подвижных юнитов');clearReach();status('Подготавливаю рельеф, дороги и препятствия для расчёта достижимости…');const size=scene.terrain.worldSize,g=await makeGrid(scene,[0,0,size,size]);if(g.missing)throw Error('Недостаточно данных о препятствиях ('+g.missing+'). Повторите расчёт после загрузки ресурсов.');await calculate('grid',{grid:g});
  for(const [index,u]of us.entries()){status('Достижимость: '+(index+1)+' / '+us.length);const times=await calculate('reach',{starts:[{point:u.start,profile:u.speedProfile}],seconds}),points=farthestPoints(g,times,u.start),color=viewPalettes[index][0];
   for(const [i,r]of points.entries()){const key='reach:'+u.id+':'+i;scene.waypoint(key,r.point,unitTitle(u)+' · '+(r.distance/1000).toFixed(1)+' км',()=>scene.focus(r.point,90));scene.waypoints.get(key).el.style.borderColor=color;scene.waypoints.get(key).el.style.color=color;}}
- status('Показаны до 5 дальних позиций для каждого из '+us.length+' самых быстрых юнитов. Это оценка по сетке '+g.step+' м, с учётом рельефа, дорог, зданий, стен и камней. Без пробок; узкие проходы меньше шага сетки могут быть недоступны.');
+ status('Показаны до 5 дальних позиций для каждого из '+us.length+' самых быстрых юнитов.');
 });
 function clearReach(){for(const id of [...scene.waypoints.keys()])if(id.startsWith('reach:'))scene.removeWaypoint(id);}
 $('clearReach').onclick=clearReach;
@@ -219,17 +383,17 @@ $('reloadReplays').onclick=()=>task(async()=>{status('Получаю списо�
 $('addReplay').onclick=()=>task(async()=>{const id=$('replayChoice').value;if(!id)throw Error('Выберите запись');status('Загружаю исторические позиции и события…');const r=await fetch('/api/planning/replays/'+encodeURIComponent(id));if(!r.ok)throw Error('Запись пока недоступна: '+await r.text());const d=await r.json(),h=loadPreparedHistory(d,scene.world);histories.push(h);const row=document.createElement('div');row.textContent=h.name;$('histories').append(row);historyDraw();status('Историческая запись загружена');});
 for(const id of ['historyTime','historyPositions','historyCombat','historyLosses'])$(id).onchange=historyDraw;
 function identity(){return JSON.stringify([mission.worldName,mission.name,scene.units.map(u=>[u.id,u.start])]);}
-$('save').onclick=()=>{if(!scene?.ready)return;const content={format:'wog-planning-1',mission:identity(),planMarkers,units:scene.units.map(({id,point,carrier,mobility,speedProfile,angles})=>({id,point,carrier,mobility,speedProfile,angles})),routes,observations:observations.map(({id,point,eye,radius,enabled,palette})=>({id,point,eye,radius,enabled,palette}))};const url=URL.createObjectURL(new Blob([JSON.stringify(content)],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download='3d-plan.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
-$('restore').onchange=e=>task(async()=>{const f=e.target.files[0];if(!f)return;if(f.size>10*1024*1024)throw Error('План слишком большой');const d=JSON.parse(await f.text());if(d.format!=='wog-planning-1'||d.mission!==identity())throw Error('План относится к другой миссии или версии');const valid=p=>Array.isArray(p)&&p.length===3&&p.every(Number.isFinite)&&p[0]>=0&&p[1]>=0&&p[0]<=scene.terrain.worldSize&&p[1]<=scene.terrain.worldSize;if(!Array.isArray(d.units)||!Array.isArray(d.routes)||d.units.some(u=>!valid(u.point)||!profiles[u.mobility])||d.routes.some(r=>!Array.isArray(r.segments)||r.segments.some(s=>!Array.isArray(s.points)||s.points.some(p=>!valid(p)))))throw Error('Некорректные данные плана');for(const id of [...scene.overlays.keys()])if(/^route(group)?:/.test(id)||id.startsWith('view:'))scene.overlay(id,null);for(const id of [...scene.waypoints.keys()])if(/^route(group)?:/.test(id)||id.startsWith('view:'))scene.removeWaypoint(id);for(const o of observations){o.token.cancelled=true;scene.viewshed.remove(o.id);}for(const saved of d.units){const u=scene.units.find(u=>u.id===saved.id);if(u){Object.assign(u,saved);scene.updateActor(u);}}if(Array.isArray(d.planMarkers)){planMarkers=d.planMarkers;sendPlanMarkers();}routes.splice(0,routes.length,...d.routes);for(const r of routes)mountRoute(r);serial=Math.max(serial,...routes.map(r=>r.id));observations.length=0;routeRows();observationRows();status('План восстановлен. Видимость сохранённых позиций пересчитывается по текущей загруженной сцене.');for(const o of d.observations||[]){if(!valid(o.point))continue;o.eye=viewHeight(o.eye);const r=await scene.visibility(o.point,o.eye,o.radius,{cancelled:false});if(r){o.token={cancelled:false};o.palette=Array.isArray(o.palette)?o.palette:viewPalette(o.id);o.enabled=o.enabled!==false;observations.push(o);serial=Math.max(serial,o.id);scene.viewshed.set(o.id,r,o.palette);scene.viewshed.toggle(o.id,o.enabled);markObservation(o);}}observationRows();});
-const tour=[['Карта миссии','Загрузите PBO в обычном планировщике, затем откройте 3D. Карта и модели берутся через локальную утилиту из вашей сборки. Пунктир обозначает отсутствующую модель.'],['Выбор и посадка','Обведите бойцов мышью. Выберите отделение или технику в списке справа; Shift дополняет выбор. Перетащите пехоту или станок на машину. Места пассажиров и грузовая вместимость проверяются отдельно по конфигам. Щелчок по машине открывает высадку всех или по одному.'],['План движения','Скорости и типы берутся из сборки. Нажмите ПКМ на нужной точке карты и выберите дорожный, свободный, ручной вариант или только положение. У выбранной пехоты общая точка. После каждого этапа добавьте следующую либо завершите маршрут. Ручной путь задаётся кликами ЛКМ: ПКМ отменяет последнюю точку, Esc отменяет путь. Попадание в круг 5 м завершает путь. Нумерация начинается заново при разделении или объединении группы. На точке показаны время участка и общее время движения.'],['Обзор и позиция','ПКМ на карте → «Обзор пехоты · 1,7 м» или «Обзор техники · 2,3 м». Цветное покрытие следует рельефу; цветом отмечается только видимая земля, закрытая и неизвестная остаётся без заливки. Нажмите метку обзора, чтобы смотреть из неё с биноклем или прицелом. Через ПКМ скрывайте или включайте закраску. При перетаскивании обзора ЛКМ кольцо показывает новую позицию, заливка пересчитывается с полной детализацией. Объекты ниже 1,4 м не перекрывают обзор. Перетаскивайте также вейпоинты; ПКМ по ним — удаление с перестроением маршрута. «Из глаз» — 1,7 м, «Из техники» — 2,3 м. В этих режимах ПКМ поворачивает взгляд из фиксированной точки; Escape возвращает свободную камеру.'],['Противник и история','Укажите сторону и время движения для расчёта по начальным позициям трёх самых быстрых юнитов. Для каждого показываются пять дальних мест. Выберите на сайте WOG Replay запись этой карты для исторических позиций, HIT и потерь до выбранной минуты.'],['Измерение и сохранение','Включите линейку: первая точка следует за мышью, щелчок закрепляет начало, второй — конец. Расстояние показано прямо на линии. Сохраните план в файл перед выходом. Расчёт не моделирует пробки, разрушения и решения игроков: ETA и обзор следует проверять на месте.']];let tourIndex=0;function showTour(){const [title,text]=tour[tourIndex];$('tourTitle').textContent=title;$('tourText').textContent=text;$('tourNext').textContent=tourIndex===tour.length-1?'Готово':'Далее';}$('help').onclick=()=>{tourIndex=0;showTour();$('tour').showModal();};$('tourNext').onclick=()=>{if(++tourIndex===tour.length)$('tour').close();else showTour();};$('tourClose').onclick=()=>$('tour').close();
+$('save').onclick=()=>{if(!scene?.ready)return;const content={...buildSaved3dState(),planMarkers};const url=URL.createObjectURL(new Blob([JSON.stringify(content)],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download='3d-plan.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+$('restore').onchange=e=>task(async()=>{const f=e.target.files[0];if(!f)return;if(f.size>10*1024*1024)throw Error('План слишком большой');const d=JSON.parse(await f.text());await applySaved3dState(d);});
+const tour=[['Карта миссии','Загрузите PBO в обычном планировщике, затем откройте 3D. Карта, Deformer и модели берутся через локальную утилиту из вашей сборки.'],['Выбор и посадка','Обведите бойцов мышью. Выберите отделение или технику в списке справа; Shift дополняет выбор. Перетащите пехоту или станок на машину.'],['План движения','Нажмите ПКМ на нужной точке карты и выберите дорожный, свободный, ручной вариант или только положение.'],['Обзор и компас','ПКМ на карте → «Обзор пехоты · 1,7 м» или «Обзор техники · 2,3 м». Компас справа сверху показывает азимут камеры (клик — поворот на Север).'],['Линейка и круги','В режиме «Линейка» кликайте точки ломаной для измерения нескольких отрезков подряд с азимутом и перепадом высот. В режиме «Круг» откладывайте радиусы мышью или точным числом.'],['Сохранение сессии','Сохранить всю сессию (расстановку, SWT-метки, маршруты и круги) можно прямо из верхней панели планировщика.']];let tourIndex=0;function showTour(){const [title,text]=tour[tourIndex];$('tourTitle').textContent=title;$('tourText').textContent=text;$('tourNext').textContent=tourIndex===tour.length-1?'Готово':'Далее';}$('help').onclick=()=>{tourIndex=0;showTour();$('tour').showModal();};$('tourNext').onclick=()=>{if(++tourIndex===tour.length)$('tour').close();else showTour();};$('tourClose').onclick=()=>$('tour').close();
 
-$('language').onchange=()=>{scene.lang=$('language').value;document.documentElement.lang=scene.lang;scene.labelsDirty=true;for(const r of routes)mountRoute(r);routeRows();};
+$('language').onchange=()=>{scene.lang=$('language').value;document.documentElement.lang=scene.lang;scene.labelsDirty=true;scene.lastLocUpdate=0;for(const r of routes)mountRoute(r);routeRows();};
 
-// One route calculator owns both maps; 2D sends edits, never a second path model.
 let snapshotTimer=null;const commands=[];
-function queueSnapshot(){if(snapshotTimer)return;snapshotTimer=setTimeout(()=>{snapshotTimer=null;if(!scene?.ready)return;const lines=routes.flatMap(r=>r.segments.filter(seg=>routeVisible(seg,selected)).map(seg=>({key:'route:'+r.id+':'+seg.id,points:seg.points,color:sideColor(scene.units.find(u=>u.id===seg.id)?.side)}))),waypoints=[...scene.waypoints.entries()].filter(([key,w])=>key.startsWith('route')&&!w.hidden).map(([key,w])=>({key,point:w.p,text:[...w.el.childNodes].map(n=>n.textContent).join(' · '),title:w.el.firstChild?.textContent||'',time:w.el.querySelector('.waypoint-time')?.textContent||'',color:w.el.style.color}));parent.postMessage({type:'planning-snapshot',snapshot:{units:scene.units.filter(gameplayObject).map(u=>({id:u.id,point:u.point,side:u.side,name:unitTitle(u),groupId:u.groupId,groupLabel:u.groupLabel,mobility:u.mobility,carrier:u.carrier,vehicleClass:u.vehicleClass,heading:(u.angles?.[1]||0)*180/Math.PI})),selected:[...selected],routes:lines,waypoints,status:$('status').textContent}},location.origin);},0);}
+function queueSnapshot(){if(snapshotTimer)return;snapshotTimer=setTimeout(()=>{snapshotTimer=null;if(!scene?.ready)return;const lines=routes.flatMap(r=>r.segments.filter(seg=>routeVisible(seg,selected)).map(seg=>({key:'route:'+r.id+':'+seg.id,points:seg.points,color:sideColor(scene.units.find(u=>u.id===seg.id)?.side)}))),waypoints=[...scene.waypoints.entries()].filter(([key,w])=>key.startsWith('route')&&!w.hidden).map(([key,w])=>({key,point:w.p,text:[...w.el.childNodes].map(n=>n.textContent).join(' · '),title:w.el.firstChild?.textContent||'',time:w.el.querySelector('.waypoint-time')?.textContent||'',color:w.el.style.color}));parent.postMessage({type:'planning-snapshot',snapshot:{units:scene.units.filter(gameplayObject).map(u=>({id:u.id,point:u.point,side:u.side,name:unitTitle(u),groupId:u.groupId,groupLabel:u.groupLabel,mobility:u.mobility,carrier:u.carrier,vehicleClass:u.vehicleClass,heading:(u.angles?.[1]||0)*180/Math.PI})),selected:[...selected],routes:lines,waypoints,rangeCircles,saved3d:buildSaved3dState(),status:$('status').textContent}},location.origin);},0);}
 function drainCommands(){if(busy||!scene?.ready||!commands.length)return;const c=commands.shift();task(async()=>{
- if(!c||!['select','route','move','delete','focus'].includes(c.action))throw Error('Неизвестное действие плана');
+ if(!c||!['select','route','move','delete','focus','restore-state'].includes(c.action))throw Error('Неизвестное действие плана');
+ if(c.action==='restore-state'){if(c.state)await applySaved3dState(c.state,{skipIdentityCheck:true});return;}
  if(c.ids){selected=new Set(c.ids.filter(id=>scene.units.some(u=>u.id===id&&gameplayObject(u))));selectionChanged();}
  if(c.action==='select')return;if(c.action==='focus'){scene.focusUnits(c.ids||[]);return;}
  if(c.action==='delete'){if(!/^route(group)?:/.test(c.key))throw Error('Неизвестная точка');await moveMarker(c.key,null);return;}

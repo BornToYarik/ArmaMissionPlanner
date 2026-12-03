@@ -61,24 +61,38 @@ assetsCatalog.Initialize(builder.Environment.ContentRootPath, externalDataDir);
 
 Console.WriteLine($"[Startup] Папка данных ArmaMissionPlannerData: {externalDataDir ?? "НЕ НАЙДЕНА"}");
 
-string? ResolveMapDirectory(string worldName)
+string[] GetCompanionDataDirs()
+{
+    var list = new List<string>();
+    var envCache = Environment.GetEnvironmentVariable("WOG_PLANNER_CACHE");
+    if (!string.IsNullOrWhiteSpace(envCache))
+        list.Add(envCache);
+    var portableSibling = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "WOG-Planner-Data"));
+    if (Directory.Exists(portableSibling))
+        list.Add(portableSibling);
+    var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    if (!string.IsNullOrEmpty(localApp))
+        list.Add(Path.Combine(localApp, "WOG-Planner"));
+    return list.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+}
+
+IEnumerable<string> ResolveAllMapDirectories(string worldName)
 {
     var safeWorld = Path.GetFileName(worldName.ToLowerInvariant());
     var candidates = new List<string>();
-
     if (externalDataDir != null)
     {
-        // 1. F:\projects\ArmaMissionPlannerData\maps\<worldName>
         candidates.Add(Path.Combine(externalDataDir, "maps", safeWorld));
-        // 2. На случай если карты лежат сразу в F:\projects\ArmaMissionPlannerData\<worldName>
         candidates.Add(Path.Combine(externalDataDir, safeWorld));
     }
-
-    // Запасные старые пути
+    foreach (var compDir in GetCompanionDataDirs())
+    {
+        if (Directory.Exists(compDir))
+            candidates.Add(Path.Combine(compDir, "maps", safeWorld));
+    }
     candidates.Add(Path.GetFullPath(Path.Combine(builder.Environment.ContentRootPath, "..", "maps", safeWorld)));
     candidates.Add(Path.Combine(builder.Environment.ContentRootPath, "maps", safeWorld));
-
-    return candidates.FirstOrDefault(Directory.Exists);
+    return candidates.Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase);
 }
 
 // 1. Загрузка и разбор PBO файла
@@ -150,8 +164,7 @@ app.MapGet("/api/assets/icon/{className}", (string className, ArmaAssetsCatalogS
 // 6. Отдача конфигурации карты map.json
 app.MapGet("/api/maps/{worldName}/map.json", (string worldName) =>
 {
-    var mapDir = ResolveMapDirectory(worldName);
-    if (mapDir != null)
+    foreach (var mapDir in ResolveAllMapDirectories(worldName))
     {
         var jsonPath = Path.Combine(mapDir, "map.json");
         if (File.Exists(jsonPath))
@@ -161,22 +174,64 @@ app.MapGet("/api/maps/{worldName}/map.json", (string worldName) =>
     return Results.NotFound(new { error = $"map.json для '{worldName}' не найден." });
 });
 
-// 7. Раздача тайлов топографической карты OCAP
+// 6b. Отдача населённых пунктов, рек, высот и ванильных значков карты (locations.json)
+app.MapGet("/api/maps/{worldName}/locations", (string worldName) =>
+{
+    var safeWorld = Path.GetFileName(worldName.ToLowerInvariant());
+    // Prefer fresh companion-dumped locations.json first, then externalDataDir
+    var locDirs = GetCompanionDataDirs()
+        .Where(Directory.Exists)
+        .Select(d => Path.Combine(d, "maps", safeWorld))
+        .Concat(ResolveAllMapDirectories(worldName))
+        .Distinct(StringComparer.OrdinalIgnoreCase);
+
+    foreach (var mapDir in locDirs)
+    {
+        var locPath = Path.Combine(mapDir, "locations.json");
+        if (File.Exists(locPath))
+            return Results.File(locPath, "application/json");
+    }
+
+    return Results.Ok(new { worldName = safeWorld, names = Array.Empty<object>(), symbols = Array.Empty<object>() });
+});
+
+// 7. Раздача тайлов топографической карты OCAP (включая альтернативные стили topoRelief / topoDark / colorRelief)
+app.MapGet("/api/maps/{worldName}/{style}/{z:int}/{x:int}/{y:int}.png", (string worldName, string style, int z, int x, int y) =>
+{
+    if (x < 0 || y < 0 || z < 0) return Results.NotFound();
+    var allowedStyles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "topo", "topoRelief", "topoDark", "colorRelief" };
+    if (!allowedStyles.Contains(style)) return Results.NotFound();
+
+    foreach (var mapDir in ResolveAllMapDirectories(worldName))
+    {
+        var styledPath = Path.Combine(mapDir, style, z.ToString(), x.ToString(), $"{y}.png");
+        if (File.Exists(styledPath))
+            return Results.File(styledPath, "image/png");
+        if (style.Equals("topo", StringComparison.OrdinalIgnoreCase))
+        {
+            var directPath = Path.Combine(mapDir, z.ToString(), x.ToString(), $"{y}.png");
+            if (File.Exists(directPath))
+                return Results.File(directPath, "image/png");
+        }
+    }
+
+    return Results.NotFound();
+});
+
 app.MapGet("/api/maps/{worldName}/{z:int}/{x:int}/{y:int}.png", (string worldName, int z, int x, int y) =>
 {
     if (x < 0 || y < 0 || z < 0) return Results.NotFound();
 
-    var safeWorld = Path.GetFileName(worldName.ToLowerInvariant());
-    var mapDir = ResolveMapDirectory(safeWorld)
-                 ?? Path.Combine(builder.Environment.ContentRootPath, "maps", safeWorld);
+    foreach (var mapDir in ResolveAllMapDirectories(worldName))
+    {
+        var localPathTopo = Path.Combine(mapDir, "topo", z.ToString(), x.ToString(), $"{y}.png");
+        var localPathDirect = Path.Combine(mapDir, z.ToString(), x.ToString(), $"{y}.png");
 
-    var localPathTopo = Path.Combine(mapDir, "topo", z.ToString(), x.ToString(), $"{y}.png");
-    var localPathDirect = Path.Combine(mapDir, z.ToString(), x.ToString(), $"{y}.png");
-
-    if (File.Exists(localPathTopo))
-        return Results.File(localPathTopo, "image/png");
-    if (File.Exists(localPathDirect))
-        return Results.File(localPathDirect, "image/png");
+        if (File.Exists(localPathTopo))
+            return Results.File(localPathTopo, "image/png");
+        if (File.Exists(localPathDirect))
+            return Results.File(localPathDirect, "image/png");
+    }
 
     return Results.NotFound();
 });

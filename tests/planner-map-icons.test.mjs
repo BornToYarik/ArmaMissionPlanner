@@ -11,7 +11,9 @@ test('WOG 2D categories distinguish infantry, armour, trucks, aircraft and stati
   ['wheeled','rhs_uaz_msv_01','car'],['air','rhs_uh60m','heli'],['air','rhs_mi8amt','heli'],
   ['air','CUP_O_MiG29_RU','plane'],['air','RHS_Su25SM','plane'],
   ['static','rhs_2b14_82mm_msv','static-mortar'],['static','rhs_Kornet_9M133','static-weapon'],
-  ['water','B_Boat_Transport_01_F','sea']
+  ['water','B_Boat_Transport_01_F','sea'],
+  ['supply','ACE_Box_82mm_Mo_HE','crate'],['wheeled','Barrel1','crate'],
+  ['wheeled','B_supplyCrate_F','crate'],['wheeled','StorageBladder_01_fuel_sand_F','crate']
  ]){
   const icon=unitMapIcon({mobility,vehicleClass});assert.equal(icon,expected,vehicleClass);
   assert.ok(fs.existsSync(new URL('../arma-planner-ui/public/planner/2d-icons/'+icon+'.svg',import.meta.url)));

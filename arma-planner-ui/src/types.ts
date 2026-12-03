@@ -10,8 +10,24 @@ export interface MissionInfo {
     groups: SquadGroup[];
     vehicles: MissionVehicle[];
     markers: MissionMarker[];
+    deformer?: MissionDeformer | null;
+    hideTerrainAreas?: HideTerrainArea[];
     scriptFiles?: MissionScriptFile[];
     validationReport?: ValidationIssue[];
+}
+
+export interface MissionDeformer {
+    gridPoints: number[][];
+    worldPoints: number[][];
+}
+
+export interface HideTerrainArea {
+    hidden: boolean;
+    position: number[];
+    size: number[];
+    angle: number;
+    shape: 'rectangle' | 'ellipse' | string;
+    mask: number;
 }
 
 export interface MissionIntel {
@@ -116,6 +132,12 @@ export interface UnitLoadout {
     uniformItems?: Record<string, number>;
     vestItems?: Record<string, number>;
     backpackItems?: Record<string, number>;
+    uniformLoad?: number;
+    uniformMaxLoad?: number | null;
+    vestLoad?: number;
+    vestMaxLoad?: number | null;
+    backpackLoad?: number;
+    backpackMaxLoad?: number | null;
 }
 
 export interface MissionVehicle {
@@ -132,6 +154,8 @@ export interface MissionVehicle {
     health?: number;
     ammo?: number;
     aceCargoSpace?: number;
+    cargoLoad?: number;
+    cargoMaxLoad?: number | null;
     aceCargoItems?: Record<string, number>;
     customAttributes?: Record<string, string>;
     cargo: VehicleCargo;

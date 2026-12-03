@@ -1517,13 +1517,7 @@ public static class MissionValidator
 
     private static bool IsStaticScenery(string typeName)
     {
-        string[] prefixes =
-        {
-            "Land_", "Misc_", "Fort_", "Wall_", "Sign_", "Fence", "BagFence",
-            "CamoNet", "RoadCone", "RoadBarrier", "Hedgehog", "Trench", "Crater",
-            "Helper", "Clutter", "Lamp", "PowerLines", "Tree", "Bush", "Rock", "ACE_ConcertinaWire"
-        };
-        return prefixes.Any(p => typeName.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+        return MissionExtractor.IsSceneryOrPropClass(typeName);
     }
 
     private static void CheckForbiddenClassPool(IReadOnlyList<string>? pool, string? primary, string context, HashSet<string> target)
