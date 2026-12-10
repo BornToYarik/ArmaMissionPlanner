@@ -26,6 +26,9 @@ const vehicleNames=new WeakMap();
 // Use historical boarding crews (including casualties), independent of seek order.
 export function vehicleName(entity,position,entities,frame=position?.[0]??-Infinity){
  if(entity.type!=='vehicle')return playerDisplayName(entity,position,frame);
+ // OCAP also records UAVs as planes/helicopters (e.g. Orlan-10 and RQ-11B).
+ // Suppress only the derived caption, including historical operator tags.
+ if(entity.isUav===true||entity.isUav===1||/uav|drone|бпла/i.test(entity.category||'')||/uav|drone|(?:^|_)orlan_?10(?:_|$)/i.test(entity.className||''))return entity.name;
  const entry=entity.affiliationHistory?affiliationEntryAt(entity.affiliationHistory,frame):null;
  const crew=entry?.[1]||position?.[5],roles=entry?.[2]||position?.[8];
  if(!Array.isArray(crew)||!crew.length)return entity.name;
@@ -106,7 +109,7 @@ export function clusterLabels(items,{distance=0,enabled=true,width=1000,height=7
   const inspected=g.items.some(p=>p.inspected),overview=Math.min(...g.items.map(p=>p.distance??distance))>1200;
   g.displayTitle=g.kind==='squad'&&overview&&!g.selected&&!inspected?(g.title.startsWith('[')?g.title.split(' · ')[0]:(p.squad||p.e?.group||g.title)):g.title;
   const captionWidth=measureText(g.displayTitle),iconWidth=g.kind==='vehicle'?48:38;
-  g.w=g.kind==='infantry'&&!g.close?22:Math.max(45,iconWidth+captionWidth+(g.kind==='squad'||g.kind==='vehicle'?18+measureText(String(g.count)):0));g.h=26;if(g.kind==='infantry'){const notes=[p.stationaryText,p.isolationText].filter(Boolean);for(const text of notes)g.w=Math.max(g.w,measureText(text)+10);g.h+=notes.length*18;}
+  g.w=g.kind==='infantry'&&!g.close?22:Math.max(45,iconWidth+captionWidth+(g.kind==='squad'||g.kind==='vehicle'?18+measureText(String(g.count)):0));g.h=26;if(g.kind==='infantry'){g.w=g.close?Math.ceil(captionWidth*11/12)+6:16;g.h=g.close?15:16;const notes=[p.stationaryText,p.isolationText].filter(Boolean);for(const text of notes)g.w=Math.max(g.w,measureText(text)+10);g.h+=notes.length*18;}
  }
  for(const g of groups){
   // Dense vehicle parks benefit from the same tag-only caption as squads.
@@ -122,6 +125,6 @@ export function clusterLabels(items,{distance=0,enabled=true,width=1000,height=7
  }
  // Anchor proximity wins over collision avoidance. Never push a marker into
  // another row or clamp it to a screen edge; that invents a displaced location.
- for(const g of groups){g.x=g.anchorX;g.y=g.anchorY;memory.delete(g.key);}
+ for(const g of groups){g.x=g.anchorX;g.y=g.anchorY;if(g.kind==='infantry'&&g.close){g.x+=g.w/2+6;g.y=g.items[0].labelAnchorY??g.y;}memory.delete(g.key);}
  return groups;
 }

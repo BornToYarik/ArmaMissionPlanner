@@ -50,6 +50,19 @@ export class EnvironmentBatches {
   for(const [key,incoming]of eligible){
    const items=[...(this.groups.get(key)?.sources||[]),...incoming];
    let entry=this.groups.get(key);if(items.length<2&&!entry)continue;
+   const additional=incoming.reduce((n,m)=>n+m.count,0);
+   if(entry&&entry.total+additional<=entry.capacity){
+    // Keep existing offsets, including holes from departed tiles. Copy only
+    // new placements; rebuilding all earlier trees on every arrival is O(n²).
+    for(const source of incoming){
+     const offset=entry.total*16;entry.offsets.set(source,offset);
+     entry.fullMatrices.set(source.instanceMatrix.array.subarray(0,source.count*16),offset);
+     entry.instanceBounds.set(this.cachedBounds(source),entry.total*4);entry.total+=source.count;
+     source.visible=false;this.owners.set(source,key);if(source.parent===this.scene)this.scene.remove(source);
+     if(!source.boundingSphere)source.computeBoundingSphere();entry.mesh.boundingSphere.union(source.boundingSphere);
+    }
+    entry.sources=items;entry.cullDirty=true;continue;
+   }
    const count=items.reduce((n,m)=>n+m.count,0);
    if(!entry||entry.capacity<count){
     const capacity=2**Math.ceil(Math.log2(Math.max(16,count))),mesh=new THREE.InstancedMesh(items[0].geometry,items[0].material,capacity);

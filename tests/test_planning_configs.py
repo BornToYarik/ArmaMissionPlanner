@@ -3,8 +3,13 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'companion'))
 from configs import _build_class_table,_build_world_table,discover_pbos,merge,turret_seats,vehicle_fields,world_fields,stringtable,resolve_names
 from vendor.mission_parser import text_sqm
-from vendor.native_assets import native_model
+from vendor.native_assets import native_model, source_for
 class ConfigMergeTests(unittest.TestCase):
+ def test_versioned_environment_keeps_exact_native_source(self):
+  source=source_for({'file':'models/quality-24b394fc282c32f6.json'}, {})
+  self.assertTrue(source.endswith('unfinished_building_01_f.p3d'),source)
+  self.assertEqual(source_for({'file':'models/unrelated.json'},{}),'')
+  self.assertEqual(source_for({'file':'models/quality-24b394fc282c32f6.json','sourceModel':'custom\\own.p3d'},{}),r'custom\own.p3d')
  def test_cargo_fields_survive_inheritance_and_names_resolve_from_stringtable(self):
   own=vehicle_fields({'ace_cargo_size':2,'ace_cargo_space':8,'ace_cargo_canLoad':0,'displayName':'$STR_GAZ'})
   self.assertEqual(merge({'ace_cargo_size':4},own)['ace_cargo_size'],2)

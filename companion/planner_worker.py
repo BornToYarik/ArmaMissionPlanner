@@ -9,6 +9,7 @@ BASE=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file
 sys.path.insert(0,str(Path(__file__).parent/'vendor'))
 from vendor import local_studio as studio
 from configs import prepare_mission, sync_cached_mission
+from satellite_layout import native_layout, LAYOUT_VERSION
 SITE='https://wogreplay.ru/'
 NET=build_opener(ProxyHandler())
 LOCAL=build_opener(ProxyHandler({}))
@@ -94,38 +95,10 @@ class SatBridge:
         wkey=world.lower()
         if wkey in self.loaded_worlds and self.proc is not None and self.proc.poll() is None:
             return True
-        index=data.get('index') or {}
-        wmeta=(data.get('worlds') or {}).get(wkey) or {}
-        sat=wmeta.get('satLayers')
-        if not sat:
-            # Fallback scan by world name substring in index
-            sat_re=re.compile(r'^(.*\\s_)(\d+)_(\d+)(_lco\.pa[ac])$')
-            for ik in index:
-                if '_lco.pa' in ik and wkey in ik:
-                    m=sat_re.match(ik)
-                    if m:
-                        pref,xs,_,suf=m.group(1),m.group(2),m.group(3),m.group(4)
-                        mx=my=0
-                        for ik2 in index:
-                            if ik2.startswith(pref) and ik2.endswith(suf):
-                                m2=sat_re.match(ik2)
-                                if m2:mx=max(mx,int(m2.group(2)));my=max(my,int(m2.group(3)))
-                        if mx>=1 and my>=1:
-                            sat={'prefix':pref,'suffix':suf,'digits':len(xs),'gridX':mx+1,'gridY':my+1}
-                            break
-        if not sat:return False
-        pref,suf,dig,gx,gy=sat['prefix'],sat['suffix'],int(sat['digits']),int(sat['gridX']),int(sat['gridY'])
-        tiles={}
-        for ty in range(gy):
-            ys=str(ty).zfill(dig)
-            for tx in range(gx):
-                key=f'{pref}{str(tx).zfill(dig)}_{ys}{suf}'
-                ent=index.get(key)
-                if ent and Path(ent.get('archive','')).is_file():
-                    tiles[f'{tx}:{ty}']=ent
-        if not tiles:return False
+        layout=native_layout(data.get('index') or {},(data.get('worlds') or {}).get(wkey) or {})
+        if not layout or not layout['placements']:return False
         proc=self._ensure_proc()
-        proc.stdin.write(json.dumps({'cmd':'world','world':wkey,'gridX':gx,'gridY':gy,'tiles':tiles})+'\n')
+        proc.stdin.write(json.dumps({'cmd':'world','world':wkey,**layout})+'\n')
         proc.stdin.flush()
         resp=json.loads(proc.stdout.readline())
         if not resp.get('ok'):return False
@@ -208,7 +181,7 @@ def proxy_handler(store,backend):
                     max_z=int(qs.get('maxZoom',['6'])[0]);mult=float(qs.get('mult',['1'])[0]);ws=float(qs.get('ws',['0'])[0])
                 except ValueError:return self.send_error(400)
                 if not (0<=z<=12 and mult>0):return self.send_error(400)
-                cache_file=store.root/'maps'/wname/'sat-tiles'/f'mz{max_z}'/str(z)/str(tx)/f'{ty}.jpg'
+                cache_file=store.root/'maps'/wname/'sat-tiles'/LAYOUT_VERSION/f'mz{max_z}'/str(z)/str(tx)/f'{ty}.jpg'
                 if cache_file.is_file():return self.response(200,cache_file.read_bytes(),'image/jpeg')
                 if ws<=0:
                     cfg_d=SAT_BRIDGE._ensure_index(store.root) or {}
@@ -231,7 +204,7 @@ def proxy_handler(store,backend):
                 except (KeyError,ValueError):return self.send_error(400)
                 if ws<=0 or x1<=x0 or y1<=y0:return self.send_error(400)
                 pkey=hashlib.sha1(f'{x0:.1f}:{y0:.1f}:{x1:.1f}:{y1:.1f}:{ws:.1f}'.encode()).hexdigest()[:16]
-                cache_file=store.root/'maps'/wname/'sat-patches'/f'{pkey}.jpg'
+                cache_file=store.root/'maps'/wname/'sat-patches'/LAYOUT_VERSION/f'{pkey}.jpg'
                 if cache_file.is_file():return self.response(200,cache_file.read_bytes(),'image/jpeg')
                 u0=x0/ws;u1=x1/ws;v0=1.0-y1/ws;v1=1.0-y0/ws
                 jpg=SAT_BRIDGE.render(store.root,wname,u0,v0,u1,v1,2048,2048,88)

@@ -2,6 +2,9 @@ WOG-Replay3D main 522fcf4fddd9c4f05d756c2ee347bf9b1bd623ec, verified 2026-11-22.
 Planner-only adapters: label-clusters.js planning names; environment.js observer loading range and independent highest-detail foliage for visibility; scene-lighting.js observer object-distance clipping. All other rendering modules copied unchanged.
 Planner adapters reuse the final terrain intersection, LOD, lighting, models and navigation formulas.
 
-Planner-only streaming: four tile consumers share the existing six-request network limiter; mission models load in four nearest-first slots. No asset LOD reduction.
+Planner-only streaming: four tile consumers share the main renderer's request limiter and frame budgets; mission models load in four nearest-first slots. No asset LOD reduction.
 
 Planner asset loading: model materials are shared with the independent highest-detail visibility source; no unused normals computed for that source. Topology is warmed in the existing worker as camera assets arrive. Failed requests are evicted and transient loads retry within fixed bounds.
+
+Renderer refreshed 2026-12-10 from WOG Replay main e7fce019dcbac7a62da4ddeb274ddc8c3215b9de.
+Shared rendering modules and their new dependencies match that revision. Planner adapters remain in environment.js (local-native models take priority over published repairs, independent visibility meshes, mission observer range), scene-lighting.js (observer distance clipping), label-clusters.js (planning captions). Terrain uses the main post-transform world coordinates, exposure, and coarse/detail cutout; native satellite patches use main exporter's RVMAT placement instead of filename-grid inference. Local visibility retains a regular terrain heightfield and its ground-projected 0.7 m target test.

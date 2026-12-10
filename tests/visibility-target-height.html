@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8"><title>Visibility target height regression</title><pre id="result">Running</pre>
+<script type="module">
+import * as T from '/planner/wog/vendor/three.module.js';
+import {visibilityDepth} from '/planner/visibility-depth.mjs';
+import {projectVisibility} from '/planner/visibility-projection.mjs';
+import {visibilityTargetHeight,minimumObstacleHeight} from '/planner/visibility-policy.mjs';
+const renderer=new T.WebGLRenderer(),checks=[];
+document.body.append(renderer.domElement);
+function ridge(height){const g=new T.PlaneGeometry(100,100,100,100);g.rotateX(-Math.PI/2);const p=g.attributes.position;for(let i=0;i<p.count;i++)p.setY(i,Math.max(0,height*(1-Math.abs(p.getX(i)))));return new T.Mesh(g,new T.MeshBasicMaterial({side:T.DoubleSide}));}
+function classify(ground,eye,objects=[],targetHeight=visibilityTargetHeight){
+ const result=projectVisibility(renderer,visibilityDepth(renderer,{origin:new T.Vector3(-10,eye,0),radius:60,meshes:objects,ground,objectsOnly:true,size:512}),{ground,size:256,targetHeight});
+ const x=10,z=.25,b=result.maskBounds,px=new Uint8Array(4);
+ renderer.readRenderTargetPixels(result.target,Math.floor((x-b.x)/b.z*256),Math.floor((b.y-z)/b.w*256),1,1,px);
+ result.target.dispose();result.nearTarget.dispose();return px[0]>128&&px[1]>128;
+}
+const check=(name,ok)=>checks.push({name,ok});
+try{
+ check('target is 0.7 m; obstacle exclusion remains 1.4 m',visibilityTargetHeight===.7&&minimumObstacleHeight===1.4);
+ const low=ridge(1);
+ check('ground behind a low ridge is hidden',!classify(low,1.7,[],0));
+ check('0.7 m target above that ground is visible',classify(low,1.7));
+ check('vehicle eye also sees low target',classify(low,2.3));
+ check('higher ridge still blocks target',!classify(ridge(3),1.7));
+ const flat=ridge(0),wall=new T.Mesh(new T.BoxGeometry(1,3,20),new T.MeshBasicMaterial());wall.position.set(0,1.5,0);
+ check('object geometry still blocks low target',!classify(flat,1.7,[wall]));
+ const clutter=new T.Mesh(new T.BoxGeometry(1,1.39,20),new T.MeshBasicMaterial());clutter.position.set(0,.695,0);
+ check('objects below 1.4 m remain transparent',classify(flat,1.7,[clutter]));
+ document.querySelector('#result').textContent=JSON.stringify({passed:checks.every(x=>x.ok),checks},null,2);
+}catch(e){document.querySelector('#result').textContent=JSON.stringify({error:e.stack,checks});}
+</script>

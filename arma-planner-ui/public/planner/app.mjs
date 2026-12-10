@@ -173,7 +173,7 @@ async function addObservation(p,eye){
  const o={id:++serial,point:p,eye:viewHeight(eye),radius:mission.wmtSettings?.viewDistance||3000,enabled:true,token:{cancelled:false},palette:viewPalette(serial)};
  status('Проверяю объёмную видимость по загруженной сцене…');const r=await scene.visibility(p,o.eye,o.radius,o.token);if(!r)return;
  for(const old of observations.filter(v=>v.enabled).slice(0,Math.max(0,observations.filter(v=>v.enabled).length-3))){old.enabled=false;scene.viewshed.toggle(old.id,false);markObservation(old);}
- observations.push(o);scene.viewshed.set(o.id,r,o.palette);markObservation(o);observationRows();status('Проекция обзора нанесена на рельеф: '+(o.eye===2.3?'2,3':'1,7')+' м над поверхностью.');
+ observations.push(o);scene.viewshed.set(o.id,r,o.palette);markObservation(o);observationRows();status('Наблюдатель: '+(o.eye===2.3?'2,3':'1,7')+' м. Заливка — видимость на высоте 0,7 м над землёй.');
 }
 async function toggleObservation(o){if(!o.enabled){const result=await scene.visibility(o.point,o.eye,o.radius,o.token);if(!result)return;const active=observations.filter(v=>v.enabled&&v!==o);for(const old of active.slice(0,Math.max(0,active.length-3))){old.enabled=false;scene.viewshed.remove(old.id);markObservation(old);}scene.viewshed.set(o.id,result,o.palette);o.enabled=true;}else{o.enabled=false;scene.viewshed.remove(o.id);}markObservation(o);observationRows();}
 function observationRows(){scene.sightAreas=observations.filter(o=>o.enabled).map(o=>({point:o.point,radius:o.radius}));const root=$('observations');root.replaceChildren();for(const o of observations){const row=document.createElement('div');row.className='smallrow';row.style.borderLeft='4px solid '+o.palette[0];row.textContent=observationTitle(o)+' · '+o.radius+' м ';

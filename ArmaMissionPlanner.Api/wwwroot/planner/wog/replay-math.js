@@ -1,3 +1,4 @@
+import {refinedSample} from './water-terrain.js';
 export const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 // OCAP's surface-relative height can be zero on an upstairs floor.
 // Absolute altitude (track slot 6) preserves floors, ladders and rooftops.
@@ -8,6 +9,7 @@ export function infantryElevation(position,ground){
  return Math.max(ground,Number.isFinite(absolute)?absolute:ground+Math.max(0,position?.[7]||0));
 }
 export function terrainHeight(t,x,north){
+ const refined=refinedSample(t,x,north);if(refined)return refined.height;
  const n=t.resolution,gx=clamp(x/t.worldSize*(n-1),0,n-1),gy=clamp(north/t.worldSize*(n-1),0,n-1),ix=Math.min(n-2,Math.floor(gx)),iy=Math.min(n-2,Math.floor(gy)),u=gx-ix,v=gy-iy;
  const a=t.heights[iy*n+ix],b=t.heights[iy*n+ix+1],c=t.heights[(iy+1)*n+ix],d=t.heights[(iy+1)*n+ix+1];
  return u+v<=1?a+(b-a)*u+(c-a)*v:d+(c-d)*(1-u)+(b-d)*(1-v);

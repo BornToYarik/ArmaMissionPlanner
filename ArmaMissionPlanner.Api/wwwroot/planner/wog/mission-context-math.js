@@ -69,6 +69,7 @@ export function terrainObjectHidden(row,category,areas=[],nativeTypes={},replace
 }
 export function terrainOverrides(points=[],step){
  const values=new Map(points.map(p=>[Math.round(p[0]/step)+':'+Math.round(p[1]/step),p[2]]));
+ if(!values.size)return {size:0,affects:()=>false,vertex:(x,y,original)=>original,sample:(x,y,base)=>base(x,y)};
  return {size:values.size,affects(x,y){const ix=Math.floor(x/step),iy=Math.floor(y/step);return [[ix,iy],[ix+1,iy],[ix,iy+1],[ix+1,iy+1]].some(p=>values.has(p.join(':')));},vertex(x,y,original){return values.get(Math.round(x/step)+':'+Math.round(y/step))??original;},sample(x,y,base){
   if(!values.size)return base(x,y);const gx=x/step,gy=y/step,ix=Math.floor(gx),iy=Math.floor(gy),u=gx-ix,v=gy-iy;
   if(![[ix,iy],[ix+1,iy],[ix,iy+1],[ix+1,iy+1]].some(p=>values.has(p.join(':'))))return base(x,y);

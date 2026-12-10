@@ -22,16 +22,16 @@ public static class SatelliteTileServer
         public uint RawSize;
     }
 
+    private sealed class Placement
+    {
+        public string Texture = "";
+        public double[] Dest = Array.Empty<double>();
+        public double[] Src = Array.Empty<double>();
+    }
     private sealed class WorldSat
     {
-        public int GridX;
-        public int GridY;
         public Dictionary<string, TileRef> Tiles = new();
-        public bool Calibrated;
-        public int BaseW = 512;
-        public int BaseH = 512;
-        public int MarginX = 16;
-        public int MarginY = 16;
+        public List<Placement> Placements = new();
     }
 
     private sealed class CachedBitmap
@@ -63,11 +63,7 @@ public static class SatelliteTileServer
                 if (cmd == "world")
                 {
                     var wName = root.GetProperty("world").GetString() ?? "";
-                    var ws = new WorldSat
-                    {
-                        GridX = root.GetProperty("gridX").GetInt32(),
-                        GridY = root.GetProperty("gridY").GetInt32(),
-                    };
+                    var ws = new WorldSat();
                     foreach (var prop in root.GetProperty("tiles").EnumerateObject())
                     {
                         var v = prop.Value;
@@ -80,6 +76,16 @@ public static class SatelliteTileServer
                             RawSize = v.GetProperty("rawSize").GetUInt32(),
                         };
                     }
+                    foreach (var p in root.GetProperty("placements").EnumerateArray())
+                    {
+                        var dest = p.GetProperty("dest").EnumerateArray().Select(v => v.GetDouble()).ToArray();
+                        var src = p.GetProperty("src").EnumerateArray().Select(v => v.GetDouble()).ToArray();
+                        if (dest.Length != 4 || src.Length != 4 || !dest.Concat(src).All(double.IsFinite))
+                            throw new ArgumentException("Invalid satellite layout");
+                        ws.Placements.Add(new Placement { Texture = p.GetProperty("texture").GetString() ?? "", Dest = dest, Src = src });
+                    }
+                    foreach (var cached in BmpCache.Values) cached.Bitmap.Dispose();
+                    BmpCache.Clear();
                     Worlds[wName] = ws;
                     WriteJson(new { ok = true, count = ws.Tiles.Count });
                 }
@@ -148,114 +154,13 @@ public static class SatelliteTileServer
         return (pixels, mip.Width, mip.Height);
     }
 
-    private static void CalibrateWorld(WorldSat ws)
+    private static Bitmap? GetTileBitmap(string worldName, WorldSat ws, string texture, int targetMinDim)
     {
-        ws.Calibrated = true;
-        // Pick a tile pair with decent color variance to detect exact Terrain Builder overlap
-        int cx = ws.GridX / 2, cy = ws.GridY / 2;
-        (byte[] Pixels, int Width, int Height)? left = null, right = null;
-
-        int[,] offsets = { { 0, 0 }, { -4, 0 }, { 4, 0 }, { 0, -4 }, { 0, 4 }, { -8, -8 }, { 8, 8 }, { -12, 4 } };
-        for (int k = 0; k < offsets.GetLength(0); k++)
-        {
-            int tx = Math.Clamp(cx + offsets[k, 0], 0, Math.Max(0, ws.GridX - 2));
-            int ty = Math.Clamp(cy + offsets[k, 1], 0, Math.Max(0, ws.GridY - 1));
-            if (!ws.Tiles.TryGetValue($"{tx}:{ty}", out var refA) || !ws.Tiles.TryGetValue($"{tx + 1}:{ty}", out var refB))
-                continue;
-            try
-            {
-                var decA = DecodePaaRaw(refA, 4096);
-                ws.BaseW = decA.Width;
-                ws.BaseH = decA.Height;
-                // Check variance on right quarter of decA so we don't calibrate on pure ocean
-                double sum = 0, sumSq = 0;
-                int cnt = 0;
-                for (int y = decA.Height / 4; y < decA.Height * 3 / 4; y += 8)
-                {
-                    int idx = (y * decA.Width + (decA.Width - 24)) * 4;
-                    double lum = decA.Pixels[idx] + decA.Pixels[idx + 1] + decA.Pixels[idx + 2];
-                    sum += lum; sumSq += lum * lum; cnt++;
-                }
-                double variance = cnt > 0 ? (sumSq / cnt) - Math.Pow(sum / cnt, 2) : 0;
-                left = decA;
-                right = DecodePaaRaw(refB, 4096);
-                if (variance > 60) break;
-            }
-            catch { }
-        }
-
-        if (left == null || right == null)
-        {
-            if (ws.Tiles.Values.FirstOrDefault() is { } anyRef)
-            {
-                try
-                {
-                    var d = DecodePaaRaw(anyRef, 4096);
-                    ws.BaseW = d.Width;
-                    ws.BaseH = d.Height;
-                }
-                catch { }
-            }
-            ws.MarginX = ws.BaseW >= 1024 ? 32 : 16;
-            ws.MarginY = ws.BaseH >= 1024 ? 32 : 16;
-            return;
-        }
-
-        var a = left.Value;
-        var b = right.Value;
-        int[] candidates = { 0, 16, 32, 64, 96, 128, 160, 256 };
-        double bestErr = double.MaxValue;
-        int bestOv = ws.BaseW >= 1024 ? 64 : 32;
-
-        foreach (var ov in candidates)
-        {
-            if (ov > a.Width / 2) continue;
-            if (ov == 0)
-            {
-                // Compare adjacent seam column a[W-1] vs b[0]
-                double seamErr = 0; int sc = 0;
-                for (int y = 32; y < a.Height - 32; y += 8)
-                {
-                    int ia = (y * a.Width + (a.Width - 1)) * 4;
-                    int ib = (y * b.Width + 0) * 4;
-                    seamErr += (Math.Abs(a.Pixels[ia] - b.Pixels[ib]) + Math.Abs(a.Pixels[ia + 1] - b.Pixels[ib + 1]) + Math.Abs(a.Pixels[ia + 2] - b.Pixels[ib + 2])) / 3.0;
-                    sc++;
-                }
-                double avgSeam = sc > 0 ? seamErr / sc : 999;
-                if (avgSeam + 2.5 < bestErr) { bestErr = avgSeam + 2.5; bestOv = 0; }
-                continue;
-            }
-            double err = 0; int n = 0;
-            int stepX = Math.Max(1, ov / 8);
-            for (int y = 32; y < a.Height - 32; y += 12)
-            {
-                for (int dx = 2; dx < ov - 2; dx += stepX)
-                {
-                    int ia = (y * a.Width + (a.Width - ov + dx)) * 4;
-                    int ib = (y * b.Width + dx) * 4;
-                    err += (Math.Abs(a.Pixels[ia] - b.Pixels[ib]) + Math.Abs(a.Pixels[ia + 1] - b.Pixels[ib + 1]) + Math.Abs(a.Pixels[ia + 2] - b.Pixels[ib + 2])) / 3.0;
-                    n++;
-                }
-            }
-            double avg = n > 0 ? err / n : 999;
-            if (avg < bestErr)
-            {
-                bestErr = avg;
-                bestOv = ov;
-            }
-        }
-
-        ws.MarginX = bestOv / 2;
-        ws.MarginY = (bestOv * ws.BaseH / Math.Max(1, ws.BaseW)) / 2;
-    }
-
-    private static Bitmap? GetTileBitmap(string worldName, WorldSat ws, int tx, int ty, int targetMinDim)
-    {
-        if (!ws.Tiles.TryGetValue($"{tx}:{ty}", out var tref))
+        if (!ws.Tiles.TryGetValue(texture, out var tref))
             return null;
 
         int bucketDim = targetMinDim <= 64 ? 64 : targetMinDim <= 128 ? 128 : targetMinDim <= 256 ? 256 : 4096;
-        string cacheKey = $"{worldName}|{tx}:{ty}|{bucketDim}";
+        string cacheKey = $"{worldName}|{texture}|{bucketDim}";
         if (BmpCache.TryGetValue(cacheKey, out var cached))
         {
             cached.LastUsed = ++_clock;
@@ -290,7 +195,6 @@ public static class SatelliteTileServer
 
     private static byte[] RenderRegion(string worldName, WorldSat ws, double u0, double v0, double u1, double v1, int outW, int outH, int quality)
     {
-        if (!ws.Calibrated) CalibrateWorld(ws);
 
         using var canvas = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
         using (var g = Graphics.FromImage(canvas))
@@ -303,52 +207,22 @@ public static class SatelliteTileServer
             double du = Math.Max(1e-9, u1 - u0);
             double dv = Math.Max(1e-9, v1 - v0);
 
-            int tx0 = Math.Max(0, (int)Math.Floor(u0 * ws.GridX));
-            int tx1 = Math.Min(ws.GridX - 1, (int)Math.Floor((u1 - 1e-9) * ws.GridX));
-            int ty0 = Math.Max(0, (int)Math.Floor(v0 * ws.GridY));
-            int ty1 = Math.Min(ws.GridY - 1, (int)Math.Floor((v1 - 1e-9) * ws.GridY));
-
-            double pxPerTile = Math.Max(outW / (du * ws.GridX), outH / (dv * ws.GridY));
-            double innerRatio = (double)(ws.BaseW - 2 * ws.MarginX) / Math.Max(1, ws.BaseW);
-            int targetMipDim = (int)Math.Ceiling((pxPerTile / Math.Max(0.25, innerRatio)) * 1.15);
-
             using var wrap = new ImageAttributes();
             wrap.SetWrapMode(WrapMode.TileFlipXY);
-
-            for (int ty = ty0; ty <= ty1; ty++)
+            foreach (var p in ws.Placements)
             {
-                double tileV0 = (double)ty / ws.GridY;
-                double tileV1 = (double)(ty + 1) / ws.GridY;
-                float dstY0 = (float)((tileV0 - v0) / dv * outH);
-                float dstY1 = (float)((tileV1 - v0) / dv * outH);
-
-                for (int tx = tx0; tx <= tx1; tx++)
-                {
-                    Bitmap? tileBmp;
-                    try { tileBmp = GetTileBitmap(worldName, ws, tx, ty, targetMipDim); }
-                    catch { continue; }
-                    if (tileBmp == null) continue;
-
-                    double tileU0 = (double)tx / ws.GridX;
-                    double tileU1 = (double)(tx + 1) / ws.GridX;
-                    float dstX0 = (float)((tileU0 - u0) / du * outW);
-                    float dstX1 = (float)((tileU1 - u0) / du * outW);
-
-                    float scaleX = (float)tileBmp.Width / ws.BaseW;
-                    float scaleY = (float)tileBmp.Height / ws.BaseH;
-                    float mx = ws.MarginX * scaleX;
-                    float my = ws.MarginY * scaleY;
-                    float iw = tileBmp.Width - 2f * mx;
-                    float ih = tileBmp.Height - 2f * my;
-
-                    var destPoints = new[]
-                    {
-                        new PointF(dstX0, dstY0),
-                        new PointF(dstX1, dstY0),
-                        new PointF(dstX0, dstY1),
-                    };
-                    g.DrawImage(tileBmp, destPoints, new RectangleF(mx, my, iw, ih), GraphicsUnit.Pixel, wrap);
-                }
+                var d = p.Dest; var s = p.Src;
+                if (d[2] <= u0 || d[0] >= u1 || d[3] <= v0 || d[1] >= v1) continue;
+                double width = (d[2]-d[0])/du*outW, height = (d[3]-d[1])/dv*outH;
+                int mip = (int)Math.Ceiling(Math.Max(width/Math.Max(.001,s[2]-s[0]), height/Math.Max(.001,s[3]-s[1])));
+                var bmp = GetTileBitmap(worldName, ws, p.Texture, mip);
+                if (bmp == null) throw new InvalidDataException("Missing satellite texture");
+                var points = new[] {
+                    new PointF((float)((d[0]-u0)/du*outW), (float)((d[1]-v0)/dv*outH)),
+                    new PointF((float)((d[2]-u0)/du*outW), (float)((d[1]-v0)/dv*outH)),
+                    new PointF((float)((d[0]-u0)/du*outW), (float)((d[3]-v0)/dv*outH)) };
+                g.DrawImage(bmp, points, new RectangleF((float)(s[0]*bmp.Width), (float)(s[1]*bmp.Height),
+                    (float)((s[2]-s[0])*bmp.Width), (float)((s[3]-s[1])*bmp.Height)), GraphicsUnit.Pixel, wrap);
             }
         }
 

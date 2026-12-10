@@ -21,12 +21,12 @@ export async function compareGroundRays(renderer,layer,terrain,ground,blockers){
  const start=performance.now(),errors=[];let completed=0;
  for(let dx=-900;dx<=900;dx+=53)for(let dz=-900;dz<=900;dz+=59){
   ray.set(new T.Vector3(layer.origin.x+dx,10000,layer.origin.z+dz),down);const hit=hitTerrain(ray);if(!hit||hit.point.distanceTo(layer.origin)>=layer.radius-5)continue;
-  const point=hit.point,delta=point.clone().sub(layer.origin),length=delta.length();ray.set(layer.origin,delta.normalize());const terrainHit=hitTerrain(ray);let blocked=!!terrainHit&&terrainHit.distance<length-.03;
+  const point=hit.point,delta=point.clone().add(new T.Vector3(0,layer.targetHeight||0,0)).sub(layer.origin),length=delta.length();ray.set(layer.origin,delta.normalize());const terrainHit=hitTerrain(ray);let blocked=!!terrainHit&&terrainHit.distance<length-.03;
   if(!blocked){cast.set(ray.origin,ray.direction);cast.far=length-.03;for(const row of rows){const hit=ray.intersectBox(row.bounds,v);if(!hit||hit.distanceTo(ray.origin)>=length-.03)continue;
    if(cast.intersectObject(row.mesh,false).some(h=>{const material=Array.isArray(row.mesh.material)?row.mesh.material[h.face.materialIndex]:row.mesh.material;return material?.visible!==false;})){blocked=true;break;}
   }}
   const nearValue=sample(point,near,layer.nearBounds),farValue=sample(point,full,layer.maskBounds);let mask=farValue?.value||[0,0];if(nearValue){const w=smooth(0,.025,nearValue.rim);mask=mask.map((v,i)=>v*(1-w)+nearValue.value[i]*w);}const got=mask[0]*smooth(.55,.95,mask[1])>=.5;if(got===blocked)errors.push({point:point.toArray(),expected:!blocked,got,mask});counts.tested++;counts[got?(blocked?'falseVisible':'trueVisible'):(blocked?'trueHidden':'falseHidden')]++;
   if(++completed%80===0)await new Promise(resolve=>setTimeout(resolve,0));
  }
- return {...counts,errors,agreement:100*(counts.trueVisible+counts.trueHidden)/counts.tested,precision:100*counts.trueVisible/(counts.trueVisible+counts.falseVisible),recall:100*counts.trueVisible/(counts.trueVisible+counts.falseHidden),milliseconds:performance.now()-start,scope:'Loaded scene, solid crowns, closed windows, placed objects >=1.4m; 1.8km square'};
+ return {...counts,errors,agreement:100*(counts.trueVisible+counts.trueHidden)/counts.tested,precision:100*counts.trueVisible/(counts.trueVisible+counts.falseVisible),recall:100*counts.trueVisible/(counts.trueVisible+counts.falseHidden),milliseconds:performance.now()-start,targetHeight:layer.targetHeight||0,scope:'Loaded scene, solid crowns, closed windows, placed objects >=1.4m; 1.8km square'};
 }

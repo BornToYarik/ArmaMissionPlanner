@@ -1,4 +1,10 @@
 export const russian={
+ 'Ruler':'Линейка',
+ 'Choose the first point':'Укажите первую точку',
+ 'Choose the second point':'Укажите вторую точку',
+ 'Select a point to start a new measurement':'Укажите точку для нового измерения',
+ 'Esc or Ruler to close':'Esc или «Линейка» — закрыть',
+ 'Ruler: select two points to measure distance. The next click starts a new measurement; Esc closes the ruler.':'Линейка: укажите две точки для измерения расстояния. Следующий щелчок начинает новое измерение; Esc закрывает линейку.',
  'Loading map…':'Загрузка карты…',
  'Nearby environment':'Окружение рядом с камерой',
  'Nearby environment: waiting for the map':'Окружение: ожидает загрузки карты',

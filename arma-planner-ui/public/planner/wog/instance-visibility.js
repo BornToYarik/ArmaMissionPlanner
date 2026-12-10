@@ -7,9 +7,11 @@ export class InstanceVisibility{
   this.key=key;
   // Retain a conservative view volume. Tiny camera steps then reuse the GPU
   // instance buffer; every corner of the actual frustum must still fit inside.
+  // The far-plane rim scales with view distance as well: a fixed 64 m rim
+  // otherwise invalidates the cache on virtually every rotation on large maps.
   let recull=!this.hasVolume;
   if(moved&&this.hasVolume){this.inverse.copy(this.matrix).invert();outer:for(const x of [-1,1])for(const y of [-1,1])for(const z of [-1,1]){this.point.set(x,y,z).applyMatrix4(this.inverse);if(!this.frustum.containsPoint(this.point)){recull=true;break outer;}}}
-  if(recull){this.projection.copy(camera.projectionMatrix);this.projection.elements[0]*=.92;this.projection.elements[5]*=.92;this.matrix.multiplyMatrices(this.projection,camera.matrixWorldInverse);this.frustum.setFromProjectionMatrix(this.matrix);this.frustum.planes[4].constant+=64;this.frustum.planes[5].constant+=64;this.hasVolume=true;}
+  if(recull){this.projection.copy(camera.projectionMatrix);this.projection.elements[0]*=.92;this.projection.elements[5]*=.92;this.matrix.multiplyMatrices(this.projection,camera.matrixWorldInverse);this.frustum.setFromProjectionMatrix(this.matrix);this.frustum.planes[4].constant+=Math.max(64,camera.far*.08);this.frustum.planes[5].constant+=64;this.hasVolume=true;}
   const planes=this.frustum.planes;
   for(const entry of groups.values()){
    if(!recull&&!entry.cullDirty)continue;

@@ -1,3 +1,4 @@
+import {MAN_GLSL} from './man-motion.js';
 // Contact, support, toe-off, recovery. Visual reference: Quaternius Jog_Fwd/Sprint.
 // The source soldier's knee is at y=.54, not at the former shin pivot y=.42.
 export const GAIT_KEYS={walkHip:[.40,-.04,-.38,.32],runHip:[.78,.08,-.55,.67],walkKnee:[.15,.12,.48,.92],runKnee:[.58,.42,1.08,1.65]};
@@ -76,14 +77,25 @@ vec3 runNormal(vec3 n,vec3 p){
 }`;
 export function visualState(type,state,sideColor){return {prone:type==='unit'&&(state===0||state===2),color:state===0?0x101215:type==='unit'&&state===2?0xa747ed:sideColor,smoke:type==='vehicle'&&state===0};}
 export function gait(speed,state,inVehicle){return state===1&&!inVehicle&&speed>0.35?Math.min(1,speed/3):0;}
-export function tintMaterial(material,animated){
+export function tintMaterial(material,animated,skin=null){
  material.onBeforeCompile=shader=>{
-  shader.fragmentShader=shader.fragmentShader.replace('#include <map_fragment>',`#ifdef USE_MAP
+  if(!animated)shader.fragmentShader=shader.fragmentShader.replace('#include <map_fragment>',`#ifdef USE_MAP
    vec4 texel=texture2D(map,vMapUv);
    float detail=clamp(dot(texel.rgb,vec3(0.2126,0.7152,0.0722))*1.65+0.22,0.22,1.0);
    diffuseColor.rgb*=detail;diffuseColor.a*=texel.a;
   #endif`);
-  if(animated){shader.vertexShader=RUN_GLSL+'\n'+shader.vertexShader;shader.vertexShader=shader.vertexShader.replace('#include <beginnormal_vertex>','vec3 objectNormal=runNormal(normal,position);');shader.vertexShader=shader.vertexShader.replace('#include <begin_vertex>','vec3 transformed=runVertex(position);');}
+  if(animated){
+   shader.fragmentShader='varying float livingTint;\n'+shader.fragmentShader.replace('#include <color_fragment>',`#ifdef USE_COLOR
+    if(livingTint < 0.5) diffuseColor.rgb *= vColor.rgb;
+   #endif`);
+   // Keep the faction accent perceptible in shade using the finished pixel.
+   shader.fragmentShader=shader.fragmentShader.replace('#include <fog_fragment>',`#include <fog_fragment>
+   #ifdef USE_COLOR
+    if(livingTint > 0.5) gl_FragColor.rgb=mix(gl_FragColor.rgb,linearToOutputTexel(vec4(vColor.rgb,1.)).rgb,0.07);
+   #endif`);
+   shader.vertexShader='varying float livingTint;\n'+shader.vertexShader.replace('#include <color_vertex>', '#include <color_vertex>\nlivingTint = actorMotion.y >= 0.0 || actorMotion.y < -2.5 ? 1.0 : 0.0;');
+   if(skin)Object.assign(shader.uniforms,skin);
+   shader.vertexShader=(skin?MAN_GLSL:RUN_GLSL)+'\n'+shader.vertexShader;shader.vertexShader=shader.vertexShader.replace('#include <beginnormal_vertex>','vec3 objectNormal=runNormal(normal,position);');shader.vertexShader=shader.vertexShader.replace('#include <begin_vertex>','vec3 transformed=runVertex(position);');}
  };
- material.customProgramCacheKey=()=>animated?'faction-suspended-gait-v19':'faction-v6';
+ material.customProgramCacheKey=()=>skin?'arma-native-skin-directional-tint-v3':animated?'infantry-texture-93-side-7-v3':'faction-v6';
 }

@@ -1,10 +1,8 @@
 import {compareGroundRays} from '/visibility-reference.mjs';
-import {foliageEnvelope} from '/planner/foliage-occluder.mjs';
-import {windowClosures} from '/planner/building-occluder.mjs';
 import {minimumObstacleHeight} from '/planner/visibility-policy.mjs';
 import * as T from '/planner/wog/vendor/three.module.js';
 import {projectVisibility} from '/planner/visibility-projection.mjs';
-import {placedHeight,visibilityDepth,visibilitySource} from '/planner/visibility-depth.mjs';
+import {placedHeight,visibilityDepth,visibilitySource,preparedVisibilityShape} from '/planner/visibility-depth.mjs';
 
 // Test-only, explicitly enabled through the audit harness. No browser automation
 // state access: the page renders its own diagnostic and exposes results in DOM.
@@ -27,7 +25,7 @@ export function installAudit(scene,observations,addObservation){
    if(source.isInstancedMesh){ids.forEach((id,i)=>{source.getMatrixAt(id,matrix);copy.setMatrixAt(i,matrix);});copy.instanceMatrix.needsUpdate=true;}
    copy.matrix.copy(source.matrixWorld);copy.matrixAutoUpdate=false;root.add(copy);meshes.push({copy,source,mask:materials});
    const category=source.userData.category;if(['tree','bush','building'].includes(category)){
-    let shape=shapeCache.get(g);if(shape===undefined){shape=category==='building'?{geometry:windowClosures(g)}:foliageEnvelope(g,[source.material].flat(),category);shapeCache.set(g,shape);if(shape?.geometry)owned.push(shape.geometry);}
+    let shape=shapeCache.get(g);if(shape===undefined){shape=preparedVisibilityShape(source);shapeCache.set(g,shape);}
     if(shape?.geometry){const hull=copy.clone();hull.geometry=shape.geometry;hull.material=new T.MeshBasicMaterial({color:0,side:T.DoubleSide});owned.push(hull.material);hull.visible=false;root.add(hull);policyCopies.push(hull);
      if(shape.foliage?.some(Boolean)){const hide=new T.MeshBasicMaterial({visible:false});owned.push(hide);const masks=Array.isArray(materials)?materials.map((m,i)=>shape.foliage[i]?hide:m):shape.foliage[0]?hide:materials;policyMaterials.push({copy,raw:materials,solid:masks});}
     }
@@ -72,8 +70,8 @@ export function installAudit(scene,observations,addObservation){
    root.updateMatrixWorld(true);
    const reference=await compareGroundRays(renderer,layer,terrain,scene.ground,[...meshes.map(m=>m.copy),...policyCopies,...root.children.filter(m=>m.isMesh&&!grounds.some(g=>g.copy===m)&&!meshes.some(s=>s.copy===m)&&!policyCopies.includes(m))]);
    for(const p of policyMaterials)p.copy.material=p.raw;
-   const dialog=document.createElement('dialog');dialog.style.maxWidth='1100px';dialog.innerHTML='<h3>Наложение на вид из точки: подробные модели</h3><p>Зелёный — видимая земля закрашена. Красный — видимая земля пропущена. Проверка 16 направлений, загруженная геометрия; для растительности — самый подробный доступный LOD; объекты ниже 1,4 м исключены по правилу планировщика. Это полнота видимой земли, а не доказательство отсутствия ложной видимости за препятствиями.</p>';
-   const pre=document.createElement('pre');pre.id='eyeAuditResult';pre.textContent=JSON.stringify({point:o.point,eye:o.eye,reference,percent:100*correct/total,policyPercent:100*rows.reduce((s,r)=>s+r.policyCorrect,0)/rows.reduce((s,r)=>s+r.policyTotal,0),total,correct,worst:worst?.row,rows},null,2);pre.style.maxHeight='130px';pre.style.overflow='auto';dialog.append(pre);
+   const dialog=document.createElement('dialog');dialog.style.maxWidth='1100px';dialog.innerHTML='<h3>Наложение на вид из точки: подробные модели</h3><p>Зелёный — участок закрашен. Красный — участок пропущен. Для цели в 0,7 м основная проверка — независимые пространственные лучи в отчёте; наложение из глаз проверяет только видимые с этой позиции пиксели земли. Проверка 16 направлений, загруженная геометрия; для растительности — самый подробный доступный LOD; объекты ниже 1,4 м исключены по правилу планировщика. Это полнота видимой земли, а не доказательство отсутствия ложной видимости за препятствиями.</p>';
+   const pre=document.createElement('pre');pre.id='eyeAuditResult';pre.textContent=JSON.stringify({point:o.point,eye:o.eye,targetHeight:layer.targetHeight,reference,percent:100*correct/total,policyPercent:100*rows.reduce((s,r)=>s+r.policyCorrect,0)/rows.reduce((s,r)=>s+r.policyTotal,0),total,correct,worst:worst?.row,rows},null,2);pre.style.maxHeight='130px';pre.style.overflow='auto';dialog.append(pre);
    if(worst){
     for(const m of meshes)m.copy.material=m.source.material;for(const m of grounds)m.copy.material=m.source.material;
     const hidden=scene.viewshed.presentationHidden;scene.viewshed.presentation(false);root.background=scene.scene.background;renderer.clear();renderer.render(root,worst.camera);renderer.readRenderTargetPixels(target,0,0,width,height,pixels);scene.viewshed.presentation(!hidden);

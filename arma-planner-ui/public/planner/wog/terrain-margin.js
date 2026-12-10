@@ -1,3 +1,4 @@
+import {groundDetailMean,groundDetailGLSL} from './terrain-textures.js';
 import * as THREE from './vendor/three.module.js';
 import {marginGrids} from './map-extent.js';
 import {waterSurface} from './water-surface.js';
@@ -6,7 +7,7 @@ import {terrainMaterial,sceneryMaterial} from './scene-lighting.js';
 import {nativeMarginHeight} from './terrain-margin-data.js';
 
 export class TerrainMargin{
- constructor(scene,terrain,sample,satellite,detail,exposure,native=null){
+ constructor(scene,terrain,sample,satellite,detail,exposure,native=null,{enhanced=false}={}){
   this.native=native;this.size=terrain.worldSize;this.coarse=sample;
   this.rays=[];const positions=[],uvs=[],indices=[],water=[],size=terrain.worldSize,half=size/2;
   for(const grid of marginGrids(terrain,(x,y)=>native?this.height(x,y):sample(x,y))){
@@ -24,8 +25,8 @@ export class TerrainMargin{
   this.satellite=satellite;this.detailWeight={value:0};const material=terrainMaterial({map:satellite,color:0xffffff});this.material=material;
   material.customProgramCacheKey=()=> 'continued-map-margin-v4';
   material.onBeforeCompile=shader=>{
-   shader.uniforms.marginTextureSize={value:satellite.image?.width||4096};shader.uniforms.marginDetail={value:detail};shader.uniforms.marginDetailWeight=this.detailWeight;shader.uniforms.marginSize={value:size};shader.uniforms.marginExposure={value:exposure};
-   shader.fragmentShader='uniform sampler2D marginDetail;\nuniform float marginSize,marginExposure,marginDetailWeight,marginTextureSize;\n'+shader.fragmentShader;
+   shader.uniforms.groundDetailAverage={value:enhanced?groundDetailMean(detail):.5};shader.uniforms.groundDetailEnhanced={value:enhanced?1:0};shader.uniforms.marginTextureSize={value:satellite.image?.width||4096};shader.uniforms.marginDetail={value:detail};shader.uniforms.marginDetailWeight=this.detailWeight;shader.uniforms.marginSize={value:size};shader.uniforms.marginExposure={value:exposure};
+   shader.fragmentShader=groundDetailGLSL+'uniform sampler2D marginDetail;\nuniform float marginSize,marginExposure,marginDetailWeight,marginTextureSize;\n'+shader.fragmentShader;
    // Continue each boundary texel outward without reversing the image.
    // Fine ground detail keeps its original world-space direction and scale.
    shader.fragmentShader=shader.fragmentShader.replace('#include <map_fragment>',`
@@ -40,11 +41,12 @@ export class TerrainMargin{
     float screenFootprint=max(length(dFdx(worldUv)),length(dFdy(worldUv)))*marginTextureSize;
     float footprint=max(screenFootprint,outsideDistance*.5*marginTextureSize/marginSize);
     vec3 edge=textureLod(map,adjacentUv,log2(max(1.,footprint))).rgb;
+    // native satellite continuation
     diffuseColor.rgb*=vec3(1.)-pow(max(vec3(0.),vec3(1.)-edge),vec3(marginExposure));
     vec3 detailSample=texture2D(marginDetail,worldUv*marginSize/8.).rgb;
-    diffuseColor.rgb*=mix(vec3(1.),clamp(detailSample*2.,vec3(.65),vec3(1.35)),marginDetailWeight);
+    diffuseColor.rgb*=mix(vec3(1.),groundGrain(detailSample,texture2D(marginDetail,worldUv*marginSize/8.,2.).rgb),marginDetailWeight);
     vec3 groundVariation=texture2D(marginDetail,worldUv*marginSize/64.).rgb;
-    diffuseColor.rgb*=mix(vec3(1.),clamp(groundVariation*2.,vec3(.8),vec3(1.2)),fade*.45);
+    diffuseColor.rgb*=mix(vec3(1.),clamp(groundGrain(groundVariation,vec3(groundDetailAverage)),vec3(.8),vec3(1.2)),fade*.45);
     diffuseColor.rgb*=mix(1.,.82,fade);
     #else
     diffuseColor.rgb*=.82;

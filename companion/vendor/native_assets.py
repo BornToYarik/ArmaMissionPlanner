@@ -1,6 +1,10 @@
 """Local native geometry and textures, independent of the website's simplified LOD."""
 import copy, hashlib, json, re, shutil, subprocess
 from pathlib import Path
+try:
+    from .environment_sources import SOURCES as ENVIRONMENT_SOURCES
+except ImportError:
+    from environment_sources import SOURCES as ENVIRONMENT_SOURCES
 
 PROFILES = {'low': (12000, 3000, 1024), 'medium': (30000, 8000, 2048), 'high': (60000, 20000, 4096)}
 
@@ -12,7 +16,8 @@ def profile(value):
 
 def source_for(meta, lookup):
     source=normalize(meta.get('sourceModel') or meta.get('source') or '')
-    return source or lookup.get(Path(meta['file']).stem, '')
+    stem=Path(meta['file']).stem
+    return source or lookup.get(stem, '') or ENVIRONMENT_SOURCES.get(stem, '')
 
 def native_model(raw, meta, base=None, environment=False):
     if not raw['triangles'] or not raw.get('nativeMaterials'):raise ValueError('Нет геометрии или материалов')
@@ -142,7 +147,7 @@ def run_upgrade(store, folders, quality, log, app):
                         visibility_owners[id(meta)]['visibilityFile']=meta['file']
                         visibility_owners[id(meta)]['visibilitySourceLod']=raw['lod']
                     else:
-                        meta.pop('pack',None);meta.update(bounds=result['bounds'],minY=result['minY'],triangles=len(result['indices'])//3)
+                        meta.pop('pack',None);meta.update(bounds=result['bounds'],minY=result['minY'],triangles=len(result['indices'])//3,localNative=True,sourceModel=raw.get('sourceModel') or source_for(meta,lookup))
                     good+=1
                     report.append({'model':key,'kind':kind,'file':file,'result':'Геометрия и текстуры из установленной сборки','before':len(base['indices'])//3 if base else None,'after':len(result['indices'])//3,'lod':raw['lod'],'missingProxies':raw.get('missingProxies',[]),'missingTextures':[m['missingTexture'] for m in raw['nativeMaterials'] if m.get('missingTexture')]})
                 except Exception as e:report.append({'model':key,'kind':kind,'result':'Сохранена модель сайта: '+str(e)[:160]});log(key+': '+str(e)[:160])

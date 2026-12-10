@@ -36,7 +36,7 @@ def entries(path):
         offset=f.tell();prefix=props.get('prefix',path.stem).strip('\\/').replace('/','\\').lower();out={}
         for name,h in rows:
             key=(prefix+'\\'+name.replace('/','\\')).strip('\\').lower()
-            if Path(name).suffix.lower() in ('.bin','.cpp','.hpp','.h','.p3d','.paa','.pac','.rtm','.xml','.csv','.wrp'):
+            if Path(name).suffix.lower() in ('.bin','.cpp','.hpp','.h','.p3d','.paa','.pac','.rtm','.xml','.csv','.wrp','.rvmat'):
                 out[key]={'archive':str(path),'offset':offset,'size':h[4],'method':h[0],'rawSize':h[1]}
             offset+=h[4]
         return out
@@ -491,7 +491,7 @@ def scan(folders,cache,log):
             g['count']+=1
 
     def _match_sat_grid(wname,wrp_path):
-        wrp_root=wrp_path.split('\\')[0] if wrp_path else ''
+        wrp_root=wrp_path.rsplit('\\',1)[0]+'\\' if '\\' in wrp_path else ''
         best=None;best_score=-1
         for pref,g in sat_grids.items():
             if g['count']<4:continue
@@ -499,7 +499,7 @@ def scan(folders,cache,log):
             parts=pl.split('\\')
             score=0
             if wname in parts:score=100
-            elif wrp_root and wrp_root in parts:score=90
+            elif wrp_root and pl.startswith(wrp_root):score=90
             elif f'map_{wname}_' in pl or f'\\{wname}_' in pl or pl.startswith(f'{wname}_'):score=80
             elif wname in pl:score=60
             if score>best_score:

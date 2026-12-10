@@ -29,6 +29,9 @@ function shapeRequest(mesh){let pending=shapeRequests.get(mesh.geometry);if(pend
  shapeRequests.set(g,pending);return pending;
 }
 export async function prepareVisibilityShapes(meshes){const unique=new Map();for(const item of meshes){const mesh=visibilitySource(item);if(['building','tree','bush'].includes(mesh.userData.category))unique.set(mesh.geometry,mesh);}const work=[...unique.values()];for(let i=0;i<work.length;i+=3)await Promise.all(work.slice(i,i+3).map(shapeRequest));}
+// Diagnostic consumers reuse the exact prepared policy geometry; CPU ray tests
+// remain independent of the cube sampling/projection under test.
+export function preparedVisibilityShape(mesh){return mesh.userData.category==='building'?{geometry:windowCache.get(mesh.geometry)}:canopyCache.get(mesh.geometry);}
 export function placedHeight(bounds,matrix){const s=bounds.getSize(new T.Vector3()),m=matrix.elements;return Math.abs(m[1])*s.x+Math.abs(m[5])*s.y+Math.abs(m[9])*s.z;}
 // Compute flat terrain planes in double precision. Derivatives of interpolated
 // world positions are too noisy for almost horizontal, kilometre-long sightlines.

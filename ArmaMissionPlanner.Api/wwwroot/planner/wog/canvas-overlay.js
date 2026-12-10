@@ -9,7 +9,7 @@ export class CanvasOverlay{
   const ctx=this.context;ctx.setTransform(this.ratio,0,0,this.ratio,0,0);ctx.clearRect(0,0,this.width,this.height);ctx.lineCap='round';
   for(const [key,node]of this.nodes){
    if(!this.used.has(key)){this.nodes.delete(key);continue;}
-   const a=node.attributes,opacity=a.class==='squad-member-point'?.95:1;ctx.beginPath();
+   const a=node.attributes,opacity=(a.opacity===undefined?1:+a.opacity)*(a.class==='squad-member-point'?.95:1);ctx.beginPath();
    if(node.tag==='line'){ctx.moveTo(+a.x1,+a.y1);ctx.lineTo(+a.x2,+a.y2);}
    else if(node.tag==='circle'){ctx.arc(+a.cx,+a.cy,+a.r,0,Math.PI*2);if(a.fill&&a.fill!=='none'){ctx.globalAlpha=opacity*(a['fill-opacity']===undefined?1:+a['fill-opacity']);ctx.fillStyle=a.fill;ctx.fill();}}
    if(a.stroke&&a.stroke!=='none'){ctx.globalAlpha=opacity*(a['stroke-opacity']===undefined?1:+a['stroke-opacity']);ctx.strokeStyle=a.stroke;ctx.lineWidth=+(a['stroke-width']||1);ctx.stroke();}

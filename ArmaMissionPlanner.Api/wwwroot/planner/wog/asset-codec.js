@@ -1,6 +1,25 @@
 // Lossless transport formats. Public callers still receive the original bytes.
 const scales=[100,100,100,1e6,1e6,1e6,1e6,1e6,1e6,1e6,1e6,1e6,1000];
 const bytes=input=>input instanceof ArrayBuffer?new Uint8Array(input):new Uint8Array(input.buffer,input.byteOffset,input.byteLength);
+export function unpackMesh(buffer){
+ const bytes=new Uint8Array(buffer);
+ if(bytes.length<8||!magic(bytes,'WGM1'))throw Error('Invalid mesh header');
+ const size=new DataView(buffer).getUint32(4,true);
+ if(size>bytes.length-8)throw Error('Truncated mesh metadata');
+ const [model,layout]=JSON.parse(new TextDecoder().decode(bytes.subarray(8,8+size)));
+ let offset=8+Math.ceil(size/4)*4;
+ const fields=new Set(['positions','uvs','uv2','skinWeights','skinIndices','indices']);
+ for(const [key,type,count] of layout){
+  const ArrayType={f:Float32Array,H:Uint16Array,I:Uint32Array}[type];
+  if(!fields.delete(key)||!ArrayType||!Number.isSafeInteger(count)||count<0)throw Error('Invalid mesh attribute');
+  const values=new ArrayType(buffer,offset,count);
+  // Existing Three.js setIndex and infantry attachment assembly accept JS index lists.
+  model[key]=key==='indices'?Array.from(values):values;
+  offset+=Math.ceil(values.byteLength/4)*4;
+ }
+ if(offset!==bytes.length||!model.positions||!model.indices)throw Error('Incomplete mesh');
+ return model;
+}
 function magic(b,name){return b.length>=4&&name.split('').every((c,i)=>b[i]===c.charCodeAt(0));}
 export function unpackPlacements(input){
  const b=bytes(input);if(!magic(b,'WOGP'))return b;

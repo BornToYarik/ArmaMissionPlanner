@@ -22,7 +22,7 @@ export function environmentCheckpoint(name,stats={}){
 export function loadCheckpoint(name){
  if(!enabled)return;
  checkpoints.push({name,ms:Math.round(performance.now())});
- if(name==='ready'){
+ if(name==='ready'||name==='first-frame'){
   const resources=performance.getEntriesByType('resource').map(r=>({file:new URL(r.name).pathname,ms:Math.round(r.duration),bytes:r.encodedBodySize,transferred:r.transferSize,cached:r.transferSize===0&&r.decodedBodySize>0,start:Math.round(r.startTime)}));
   const report=JSON.stringify({checkpoints,requests:resources.length,transferredBytes:resources.reduce((n,r)=>n+r.transferred,0),cachedResources:resources.filter(r=>r.cached).length,bytes:resources.reduce((n,r)=>n+r.bytes,0),slowest:resources.sort((a,b)=>b.ms-a.ms).slice(0,12)});
   document.documentElement.dataset.loadProfile=report;

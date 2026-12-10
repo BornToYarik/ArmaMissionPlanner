@@ -1,6 +1,8 @@
+import {refinedSample} from './water-terrain.js';
 // Sample the actual coarse mesh's vertex normals using its triangle diagonal.
 // The detailed rim must shade exactly like the surface that continues outside it.
 export function coarseNormalAt(terrain,normals,x,north){
+ const refined=refinedSample(terrain,x,north);if(refined){const out=[0,0,0];for(let i=0;i<3;i++)for(let axis=0;axis<3;axis++)out[axis]+=normals[refined.ids[i]*3+axis]*refined.weights[i];return out;}
  const n=terrain.resolution,size=terrain.worldSize;
  const gx=Math.max(0,Math.min(n-1,x/size*(n-1))),gy=Math.max(0,Math.min(n-1,north/size*(n-1)));
  const ix=Math.min(n-2,Math.floor(gx)),iy=Math.min(n-2,Math.floor(gy)),u=gx-ix,v=gy-iy,a=iy*n+ix;

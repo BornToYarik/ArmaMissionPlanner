@@ -56,6 +56,7 @@ export function armedInfantry(source){
  }
  // Shared 40-triangle helmet shell, no texture download or extra draw object.
  const helmetStart=data.positions.length,helmetFirst=helmetStart/3,helmetIndex=data.indices.length;
+ if(!source.gameInfantry){
  for(let ring=0;ring<3;ring++)for(let j=0;j<8;j++){
   const a=j*Math.PI/4,r=[1,.86,.45][ring],x=Math.cos(a)*.118*r,z=Math.sin(a)*.145*r-.022;
   const y=[1.705,1.80,1.865][ring]+(ring===0?Math.max(0,-Math.sin(a))*.035:0);
@@ -69,6 +70,7 @@ export function armedInfantry(source){
  for(let j=0;j<8;j++)data.indices.push(helmetFirst+16+j,helmetFirst+24,helmetFirst+16+(j+1)%8);
  const helmetMaterial=data.materials.length;data.materials.push({helmet:true});data.groups.push({start:helmetIndex,count:data.indices.length-helmetIndex,materialIndex:helmetMaterial});
  for(let i=helmetStart;i<data.positions.length;i+=3){const x=data.positions[i],y=data.positions[i+1],z=data.positions[i+2],dy=y-1.50;rest.push(Math.cos(.10)*x-Math.sin(.10)*dy,1.50+Math.sin(.10)*x+Math.cos(.10)*dy,z);}
+ }
  // Walk with the stock shouldered; running keeps the existing low-ready pose.
  const aim=[...data.positions];
  for(let i=0;i<source.positions.length;i+=3){
