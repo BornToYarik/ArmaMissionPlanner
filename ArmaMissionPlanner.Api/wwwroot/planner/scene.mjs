@@ -49,7 +49,7 @@ export class PlanningScene {
   async load(mission){
     this.mission=mission;this.world=mission.worldName.toLowerCase();this.status('Загрузка карты и справочников…');
     const [terrain,catalog,actors,detailMeta]=await Promise.all([json(`terrain/${this.world}-detail.json`),json(`environment/worlds/${this.world}.json`),json('models/catalog.json'),fetch(`terrain/${this.world}/index.json`,{cache:'no-cache'}).then(r=>r.ok?r.json():null).catch(()=>null)]);
-    this.terrain=terrain;this.catalog=catalog;this.actorCatalog=actors;try{this.nativeCatalog=await json('models/planning-native-catalog.json');}catch{this.nativeCatalog={classes:{},models:{},parameters:{}};}this.half=terrain.worldSize/2;
+    this.terrain=terrain;this.catalog=catalog;this.actorCatalog={...actors,classes:Object.fromEntries(Object.entries(actors.classes||{}).map(([k,v])=>[k.toLowerCase(),v]))};try{this.nativeCatalog=await json('models/planning-native-catalog.json');}catch{this.nativeCatalog={classes:{},models:{},parameters:{}};}this.half=terrain.worldSize/2;
     const deformStep=detailMeta?.cellSize||terrain.sourceCellSize||(terrain.worldSize/(detailMeta?.resolution||terrain.sourceResolution||4096));
     const deformPts=[...(mission.deformer?.gridPoints||[]).map(([gx,gy,z])=>[gx*deformStep,gy*deformStep,z]),...(mission.deformer?.worldPoints||[])];
     this.deformerPoints=deformPts;this.deformer=terrainOverrides(deformPts,deformStep);
@@ -135,9 +135,9 @@ if(satPatchReady>0.5){
   }
   async actorModel(key,native=false){return cachedRequest(this.modelCache,(native?'native:':'base:')+key,async()=>{const meta=(native?this.nativeCatalog:this.actorCatalog).models[key],raw=await json(meta.file),d=!native&&key===this.actorCatalog.infantry?armedInfantry(raw):raw,g=new T.BufferGeometry();g.setAttribute('position',new T.Float32BufferAttribute(d.aimPositions||d.positions,3));g.setIndex(d.indices);if(d.uvs)g.setAttribute('uv',new T.Float32BufferAttribute(d.uvs,2));g.computeVertexNormals();for(const r of d.groups||[])g.addGroup(r.start,r.count,r.materialIndex);
     const created=[];try{const mats=await mapLimited(d.materials||[{}],3,async m=>{let map;if(m.texture){map=await cachedRequest(this.actorTextures??=new Map(),m.texture,()=>retryAsset(async()=>{const texture=await new T.TextureLoader().loadAsync(m.texture);texture.colorSpace=T.SRGBColorSpace;return texture;}));}const color=Array.isArray(m.color)?new T.Color(...m.color):m.color||0xffffff,material=sceneryMaterial({...map?{map}:{},color,side:T.DoubleSide,alphaTest:m.alphaTest||0});created.push(material);return material;});return {g,mats:d.groups?.length?mats:mats[0]};}catch(error){g.dispose();for(const m of created)m.dispose();throw error;}});}
-  async addActor(u){const nativeKey=this.nativeCatalog.classes[u.vehicleClass.toLowerCase()],native=u.mobility!=='foot'&&!!this.nativeCatalog.models[nativeKey];const key=u.mobility==='foot'?this.actorCatalog.infantry:(native?nativeKey:null)||this.actorCatalog.classes[u.vehicleClass];let mesh;
+  async addActor(u){const nativeKey=this.nativeCatalog.classes[u.vehicleClass.toLowerCase()],native=u.mobility!=='foot'&&!!this.nativeCatalog.models[nativeKey];const key=u.mobility==='foot'?this.actorCatalog.infantry:(native?nativeKey:null)||this.actorCatalog.classes[u.vehicleClass.toLowerCase()];let mesh;
     if(key){const {g,mats}=await this.actorModel(key,native);let materials=mats;if(u.mobility==='foot'){materials=[mats].flat().map(mat=>{const m=mat.clone();m.color.set(sideColor(u.side));tintMaterial(m,false);clipObserverObjects(m);return m;});if(!Array.isArray(mats))materials=materials[0];}mesh=new T.Mesh(g,materials);}
-    else {const id=Object.entries(this.catalog.models).find(([,m])=>m?.classes?.includes(u.vehicleClass)||m?.className===u.vehicleClass)?.[0];if(id==null)throw Error('Нет сопоставления класса');const m=await this.environment.model(id);mesh=new T.Mesh(m.geometry,m.materials);}
+    else {const cls=u.vehicleClass.toLowerCase(),id=Object.entries(this.catalog.models).find(([,m])=>m?.classes?.some(c=>c.toLowerCase()===cls)||m?.className?.toLowerCase()===cls)?.[0];if(id==null)throw Error('Нет сопоставления класса');const m=await this.environment.model(id);mesh=new T.Mesh(m.geometry,m.materials);}
     mesh.userData.category=u.scenery?'building':u.mobility==='static'&&!gameplayObject(u)?'building':null;this.placeActor(u,mesh,false);
   }
   addPlaceholder(u){const g=u.mobility==='foot'?new T.CapsuleGeometry(.3,1,4,6):new T.BoxGeometry(2,1.4,3);const mesh=new T.Mesh(g,clipObserverObjects(new T.MeshLambertMaterial({color:0xdd9b48,wireframe:true})));this.placeActor(u,mesh,true);}
@@ -436,10 +436,10 @@ if(satPatchReady>0.5){
       const base=infantry?shortRole(u.roleDescription||u.vehicleClass,this.lang):vehicleName(u,this.lang);
       entities.set(u.id,{id:u.id,name:(tag?'['+tag+'] · ':'')+base,group:u.groupLabel||String(u.groupId??''),type:infantry?'unit':'vehicle',category:u.mobility,className:u.vehicleClass,side:u.side,planning:true,planningTag:tag});
       positions.set(u.id,[0,u.point[0],u.point[1],0,1,u.carrier!=null?1:infantry?0:(crews.get(u.id)||[])]);
-      // Supplies and scenery remain selectable on the model, without a vehicle
-      // roster marker on every ammunition box. Selected objects are still named.
+      // Scenery, supplies and locked vehicles never acquire a vehicle label,
+      // including when a model is inspected directly.
       const decoration=!gameplayObject(u);
-      if((u.mesh.visible||u.carrier!=null&&u.mobility==='foot')&&(!decoration||this.selectedIds.includes(u.id)))drawn.set(u.id,{position:u.mesh.position,height:infantry?1.8:2.5,carrier:u.carrier});
+      if((u.mesh.visible||u.carrier!=null&&u.mobility==='foot')&&!decoration)drawn.set(u.id,{position:u.mesh.position,height:infantry?1.8:2.5,carrier:u.carrier});
     }
     this.labelState={entities,positions,drawn};this.labelsDirty=false;if(!this.roster)this.roster=new UnitRoster(this.container,{select:ids=>this.onRosterSelect?.(ids),focus:ids=>this.focusUnits(ids),side:value=>this.onRosterSide?.(value)});this.roster.update(this.units,this.visibleSide,this.selectedIds,this.lang,this.assignments);
   }

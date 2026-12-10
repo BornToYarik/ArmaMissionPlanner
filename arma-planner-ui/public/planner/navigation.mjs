@@ -2,6 +2,7 @@ import {json} from './scene.mjs';
 import {cell} from './core.mjs';
 import {footprint,addObstacle} from './navigation-obstacles.mjs';
 import {gameplayObject} from './terrain-overlays.mjs';
+import {navigationSurface} from './navigation-scenery.mjs';
 import * as T from 'three';
 const pause=()=>new Promise(r=>setTimeout(r,0));
 export async function makeGrid(scene,bounds,step=null){
@@ -33,7 +34,9 @@ export async function makeGrid(scene,bounds,step=null){
   for(const rows of env.buildingCells?.values()||[]){await prepareRows(rows);for(const row of rows)blockRow(row);}
   // Mission scenery is already loaded and shares its bounds with selection.
   for(const mesh of [...scene.missionMeshes,...scene.actors.filter(m=>!gameplayObject(m.userData.unit))]){
-    const u=mesh.userData.unit;if(u?.missing){if(u.point[0]>=x&&u.point[0]<=xmax&&u.point[1]>=y&&u.point[1]<=ymax)g.missing++;continue;}
+    const u=mesh.userData.unit;
+    if(navigationSurface(u,scene.nativeCatalog?.parameters?.[u?.vehicleClass?.toLowerCase()]?.sourceModel))continue;
+    if(u?.missing){if(u.point[0]>=x&&u.point[0]<=xmax&&u.point[1]>=y&&u.point[1]<=ymax)g.missing++;continue;}
     mesh.updateMatrixWorld(true);mesh.geometry.computeBoundingBox();const b=mesh.geometry.boundingBox,points=[];
     for(const xx of [b.min.x,b.max.x])for(const yy of [b.min.y,b.max.y])for(const zz of [b.min.z,b.max.z]){const v=new T.Vector3(xx,yy,zz).applyMatrix4(mesh.matrixWorld);points.push([v.x+scene.half,scene.half-v.z]);}
     const poly=footprint(points);if(poly.some(p=>p[0]>=x-200&&p[0]<=xmax+200&&p[1]>=y-200&&p[1]<=ymax+200))addObstacle(g,poly);

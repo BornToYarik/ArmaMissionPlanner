@@ -33,3 +33,14 @@ test('RTS selection excludes buildings, wrecks and supplies while retaining stat
   assert.equal(gameplayObject({vehicleClass:'Mod_CustomWreck',mobility:'tracked',gameplay:true}),false);
   for(const [vehicleClass,mobility]of [['O_Soldier_F','foot'],['rhs_bmp1','tracked'],['Mi8','air'],['LOP_TKA_Static_DSHKM','static'],['rhs_2b14_82mm_msv','static']])assert.equal(gameplayObject({vehicleClass,mobility}),true,vehicleClass);
 });
+
+test('locked Border aircraft and SAMs have no playable vehicle marker',()=>{
+ for(const vehicleClass of ['RHS_A10','O_SAM_System_04_F','rhs_gaz66_r142_msv']){
+  assert.equal(gameplayObject({vehicleClass,mobility:'air',gameplay:true,lockStatus:'LOCKED'}),false);
+  assert.equal(gameplayObject({vehicleClass,mobility:'air',gameplay:true,lockStatus:'UNLOCKED'}),true);
+ }
+ for(const vehicleClass of ['rhs_mine_tm62m','PlasticBarrier_03_orange_F','CUP_A1_Road_asf10_100','CUP_sign_noDriving_new','jbad_paletaA','CargoPlaftorm_01_brown_F']){
+  assert.equal(gameplayObject({vehicleClass,mobility:'wheeled'}),false,vehicleClass);
+ }
+ assert.equal(gameplayObject({vehicleClass:'rhs_bmp1',mobility:'tracked',health:0}),false);
+});

@@ -1,4 +1,5 @@
 import {shortRole} from '../public/planner/planning-units.mjs';
+import {gameplayObject} from '../public/planner/terrain-overlays.mjs';
 import './Planning2D.css';
 import {unitMapIcon,isSupplyOrPropClass,isPurePropOrWreckClass,normalizedHeading} from './unit-map-icons';
 import {useEffect,useRef,useState} from 'react';
@@ -27,6 +28,7 @@ export default function Planning2D({map,mission,snapshot,assignments,side,comman
     const ref=native[v.vehicleClass.toLowerCase()],src=ref?.sourceModel||'';
     if(isPurePropOrWreckClass(v.vehicleClass,src)||isSupplyOrPropClass(v.vehicleClass,src))return false;
     if(ref?.gameplay===false)return false;
+    if(!gameplayObject({...v,mobility:ref?.mobility||'wheeled',gameplay:ref?.gameplay}))return false;
     return true;
    }).map(v=>{
     const ref=native[v.vehicleClass.toLowerCase()];
