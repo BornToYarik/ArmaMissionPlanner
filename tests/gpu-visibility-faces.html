@@ -1,0 +1,23 @@
+<!doctype html><meta charset="utf-8"><title>Cached visibility correctness</title><pre id="result">Running…</pre><script type="module">
+import * as T from '/planner/wog/vendor/three.module.js';
+import {visibilityDepth} from '/planner/visibility-depth.mjs';
+const renderer=new T.WebGLRenderer(),checks=[],check=(name,ok,details)=>checks.push({name,ok,details});
+try{
+ const g=new T.BoxGeometry(3,8,7),material=Array.from({length:6},()=>new T.MeshBasicMaterial()),meshes=[];
+ for(let tile=0;tile<4;tile++){const m=new T.InstancedMesh(g,material,100);for(let i=0;i<100;i++){const angle=i*2.399963,rad=12+i*2;m.setMatrixAt(i,new T.Matrix4().makeTranslation(Math.cos(angle)*rad+tile*80,4,Math.sin(angle)*rad));}m.instanceMatrix.needsUpdate=true;m.updateMatrixWorld();meshes.push(m);}
+ const other=new T.Mesh(new T.SphereGeometry(5,12,8),new T.MeshBasicMaterial());other.position.set(-15,8,7);other.rotation.z=.4;other.scale.set(1,2,.7);other.updateMatrixWorld();meshes.push(other);
+ const mask=new T.DataTexture(new Uint8Array([255,255,255,0,255,255,255,255,255,255,255,255,255,255,255,0]),2,2);mask.needsUpdate=true;
+ const cutout=new T.Mesh(new T.BoxGeometry(15,9,.5),new T.MeshBasicMaterial({map:mask,alphaTest:.5}));cutout.position.set(1,4.5,15);cutout.updateMatrixWorld();meshes.push(cutout);
+ const size=128,radius=700,options={radius,meshes,objectsOnly:true,size},read=target=>Array.from({length:6},(_,face)=>{const a=new Float32Array(size*size*4);renderer.readRenderTargetPixels(target,0,0,size,size,a,face);return a;});
+ for(const x of [0,2,20,180,210]){
+  const origin=new T.Vector3(x,1.7,-9),cached=read(visibilityDepth(renderer,{...options,origin}).target),reference=read(visibilityDepth(renderer,{...options,origin,cacheFaces:false,mergeGroups:false}).target);
+  let different=0,maxDelta=0;for(let f=0;f<6;f++)for(let i=0;i<cached[f].length;i++){const d=Math.abs(cached[f][i]-reference[f][i]);maxDelta=Math.max(maxDelta,d);if(d>1e-4)different++;}
+  check('six faces match reference at '+x+' m',different===0,{different,maxDelta,values:6*size*size*4});
+ }
+ meshes[0].setMatrixAt(0,new T.Matrix4().makeTranslation(15,4,0));meshes[0].instanceMatrix.needsUpdate=true;
+ const origin=new T.Vector3(10,1.7,-9),a=read(visibilityDepth(renderer,{...options,origin}).target),b=read(visibilityDepth(renderer,{...options,origin,cacheFaces:false,mergeGroups:false}).target);
+ let mismatch=0;for(let f=0;f<6;f++)for(let i=0;i<a[f].length;i++)if(Math.abs(a[f][i]-b[f][i])>1e-4)mismatch++;
+ check('changed object invalidates cached geometry',mismatch===0,{mismatch});
+}catch(e){checks.push({name:'exception',ok:false,error:e.stack});}
+document.querySelector('#result').textContent=JSON.stringify(checks,null,2);document.body.dataset.passed=String(checks.every(c=>c.ok));
+</script>

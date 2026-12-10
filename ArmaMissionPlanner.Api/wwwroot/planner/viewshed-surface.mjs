@@ -1,4 +1,5 @@
 import * as T from './wog/vendor/three.module.js';
+import {releaseVisibilityResult} from './visibility-targets.mjs';
 export const viewPalettes=[['#39dba3','#e46789'],['#55bcff','#d99739'],['#c492ff','#a1ad42'],['#72e1dc','#e28d69'],['#e5c35d','#a889b4']];
 export function viewPalette(index){return viewPalettes[index]||[0,.45].map(offset=>'#'+new T.Color().setHSL((index*.61803398875+offset)%1,.6,.6).getHexString());}
 export {sightTestGLSL} from './visibility-sampling.mjs';
@@ -10,7 +11,7 @@ export class ViewshedSurface{
  toggle(id,on){if(!on){this.remove(id);return;}const layer=this.layers.get(id);if(layer)layer.enabled=true;this.sync();}
  presentation(on){this.presentationHidden=!on;this.sync();}
  suspend(on){this.suspended=on;this.sync();}
- remove(id){this.layers.get(id)?.target.dispose();this.layers.get(id)?.nearTarget?.dispose();this.layers.delete(id);this.sync();}
+ remove(id){releaseVisibilityResult(this.layers.get(id));this.layers.delete(id);this.sync();}
  sync(){const layers=[...this.layers.values()].filter(l=>l.enabled&&!l.fullyUnknown).slice(-4);for(let i=0;i<4;i++){const l=layers[i];this.uniforms['viewOn'+i].value=l&&!this.suspended&&!this.presentationHidden?1:0;this.uniforms['viewMap'+i].value=l?.target.texture||this.empty;this.uniforms['viewNearMap'+i].value=l?.nearTarget?.texture||l?.target.texture||this.empty;if(l){this.uniforms['viewBounds'+i].value.copy(l.maskBounds);this.uniforms['viewNearBounds'+i].value.copy(l.nearBounds||l.maskBounds);this.uniforms['viewColor'+i].value=l.color;}}}
  attach(shader){Object.assign(shader.uniforms,this.uniforms);
   shader.vertexShader='varying vec3 sightWorld;\n'+shader.vertexShader;

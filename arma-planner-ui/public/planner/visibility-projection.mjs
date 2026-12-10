@@ -2,6 +2,7 @@ import * as T from './wog/vendor/three.module.js';
 import {visibilityTargetHeight} from './visibility-policy.mjs';
 import {sightCoverageGLSL} from './visibility-sampling.mjs';
 import {terrainField,terrainTraceGLSL} from './visibility-terrain.mjs';
+import {acquireVisibilityTarget,releaseVisibilityTarget} from './visibility-targets.mjs';
 const materialCache=new WeakMap();
 const objectTest=`float sightTest(samplerCube cube,vec3 ray,vec3 actual,float len){vec4 p=textureCube(cube,ray);if(dot(p.xyz,p.xyz)<.5)return 1.;float d=dot(p.xyz,actual);return d<=0.||p.w-dot(p.xyz,actual*len)>=-.008?1.:0.;}`;
 // Bake LOS once onto a top-down mask. Normal frames only tint the terrain,
@@ -10,7 +11,7 @@ function bakeVisibility(renderer,result,{ground,detail,bounds,blend=1,size=2048,
  const coarseField=terrainField(ground),fineField=terrainField(detail,blend)||coarseField;
  const {origin,radius}=result,span=maskRadius||radius,extent=new T.Box3().setFromObject(ground),x0=Math.max(extent.min.x,origin.x-span),x1=Math.min(extent.max.x,origin.x+span),z0=Math.max(extent.min.z,origin.z-span),z1=Math.min(extent.max.z,origin.z+span);
  const width=Math.max(1,x1-x0),height=Math.max(1,z1-z0),maskBounds=new T.Vector4(x0,z1,width,height);
- const target=new T.WebGLRenderTarget(size,size,{minFilter:T.LinearFilter,magFilter:T.LinearFilter,depthBuffer:false,generateMipmaps:false}),root=new T.Scene();
+ const target=acquireVisibilityTarget(renderer,size),root=new T.Scene();
  const add=(source,coarse)=>{if(!source)return;let cache=materialCache.get(renderer);if(!cache){cache=new Map();materialCache.set(renderer,cache);}let material=cache.get(coarse);if(!material){material=new T.ShaderMaterial({side:T.DoubleSide,depthTest:false,depthWrite:false,toneMapped:false,uniforms:{targetHeight:{value:targetHeight},eye:{value:origin},cube:{value:result.target.texture},radius:{value:radius},texel:{value:1/result.resolution},detailBounds:{value:bounds||new T.Vector4(1,1,-1,-1)},blend:{value:blend},coarseHeight:{value:coarseField.heights},coarseRange:{value:coarseField.ranges},coarseGrid:{value:coarseField.grid},coarseInfo:{value:coarseField.info},fineHeight:{value:fineField.heights},fineRange:{value:fineField.ranges},fineGrid:{value:fineField.grid},fineInfo:{value:fineField.info},fineOn:{value:detail?1:0}},defines:coarse?{COARSE:1}:{DETAIL:1},vertexShader:`uniform float targetHeight;uniform vec3 eye;uniform float blend;varying vec3 delta;varying vec2 groundXZ;
  #ifdef DETAIL
  attribute float terrainPrevious;
@@ -31,7 +32,7 @@ function bakeVisibility(renderer,result,{ground,detail,bounds,blend=1,size=2048,
  add(ground,true);add(detail,false);
  const camera=new T.OrthographicCamera(-width/2,width/2,height/2,-height/2,.1,300000);camera.position.set((x0+x1)/2,100000,(z0+z1)/2);camera.up.set(0,0,-1);camera.lookAt((x0+x1)/2,0,(z0+z1)/2);
  const color=renderer.getClearColor(new T.Color()),alpha=renderer.getClearAlpha(),old=renderer.getRenderTarget();
- try{renderer.setClearColor(0,0);renderer.setRenderTarget(target);renderer.clear();renderer.render(root,camera);}catch(e){target.dispose();throw e;}finally{renderer.setRenderTarget(old);renderer.setClearColor(color,alpha);}
+ try{renderer.setClearColor(0,0);renderer.setRenderTarget(target);renderer.clear();renderer.render(root,camera);}catch(e){releaseVisibilityTarget(target);throw e;}finally{renderer.setRenderTarget(old);renderer.setClearColor(color,alpha);}
  return {...result,pooled:false,target,targetHeight,maskBounds,maskResolution:size};
 }
 
@@ -41,13 +42,13 @@ export function projectVisibility(renderer,result,options){
  if(options.cooperative)return projectVisibilityOverFrames(renderer,result,options);
  const full=bakeVisibility(renderer,result,options);let near;
  try{near=bakeVisibility(renderer,result,{...options,size:1536,maskRadius:Math.min(result.radius,384)});}
- catch(e){full.target.dispose();throw e;}finally{if(!result.pooled)result.target.dispose();}
+ catch(e){releaseVisibilityTarget(full.target);throw e;}finally{if(!result.pooled)result.target.dispose();}
  return {...full,nearTarget:near.target,nearBounds:near.maskBounds};
 }
 
 async function projectVisibilityOverFrames(renderer,result,options){
  const full=bakeVisibility(renderer,result,options);let near;
  try{await new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));near=bakeVisibility(renderer,result,{...options,size:1536,maskRadius:Math.min(result.radius,384)});}
- catch(e){full.target.dispose();throw e;}finally{if(!result.pooled)result.target.dispose();}
+ catch(e){releaseVisibilityTarget(full.target);throw e;}finally{if(!result.pooled)result.target.dispose();}
  return {...full,nearTarget:near.target,nearBounds:near.maskBounds};
 }
