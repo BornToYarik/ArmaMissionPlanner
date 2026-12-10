@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><title>Planner render regression</title><script type="importmap">{"imports":{"three":"/planner/wog/vendor/three.module.js"}}</script><pre id="result">Running</pre><script type="module">
+import * as T from '/planner/wog/vendor/three.module.js';
+import {SceneryWarmup} from '/planner/wog/scenery-warmup.js';
+import {RouteLine} from '/planner/route-line.mjs';
+import {drapePath} from '/planner/terrain-overlays.mjs';
+const checks=[],check=(name,ok,actual)=>checks.push({name,ok,actual});
+try{
+ const renderer=new T.WebGLRenderer({preserveDrawingBuffer:true});renderer.setSize(128,128);document.body.append(renderer.domElement);const scene=new T.Scene();scene.background=new T.Color('#456789');const camera=new T.PerspectiveCamera(45,1,.1,10000);camera.position.set(0,0,10);camera.lookAt(0,0,0);renderer.render(scene,camera);const gl=renderer.getContext(),read=()=>{const p=new Uint8Array(128*128*4);gl.readPixels(0,0,128,128,gl.RGBA,gl.UNSIGNED_BYTE,p);return p;},before=read();
+ const target=new T.WebGLRenderTarget(1,1);target.texture.colorSpace=renderer.outputColorSpace;const warm=new SceneryWarmup(renderer,scene,camera,target,{acquire:m=>m.clone(),recycle:(a,b)=>b.dispose()});
+ const model={geometry:new T.PlaneGeometry(200,200),materials:new T.MeshBasicMaterial({color:'red',side:T.DoubleSide})};warm.upload(new T.Group().add(new T.InstancedMesh(model.geometry,model.materials,1)),false);const after=read();check('model preparation cannot alter the visible framebuffer',before.every((v,i)=>v===after[i]));check('default render target restored',renderer.getRenderTarget()===null);
+ // Repeated terrain morphs with a ground line on a steep slope. It must remain
+ // visible while respecting terrain depth (depthTest is deliberately enabled).
+ scene.clear();scene.background=new T.Color('black');const g=new T.PlaneGeometry(100,100,10,10);g.rotateX(-Math.PI/2);const p=g.attributes.position;const ground=new T.Mesh(g,new T.MeshBasicMaterial({color:0x555555,side:T.DoubleSide,polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-1}));scene.add(ground);const line=new RouteLine('#00ff00',3.5);scene.add(line);const counts=[];camera.position.set(0,30,70);camera.lookAt(0,0,0);for(const blend of [0,.25,.5,.75,1,0]){for(let i=0;i<p.count;i++)p.setY(i,p.getX(i)*.45*blend);p.needsUpdate=true;g.computeBoundingSphere();line.setPoints(drapePath([[0,40],[100,60]],[{bounds:[0,0,100,100],step:10}],(x,z)=>(x-50)*.45*blend).map(([x,z,y])=>new T.Vector3(x-50,y,z-50)));renderer.render(scene,camera);const px=read();let green=0;for(let i=0;i<px.length;i+=4)if(px[i+1]>px[i]*1.7&&px[i+1]>px[i+2]*1.7)green++;counts.push(green);}check('ground route remains visible through terrain morphs',counts.every(n=>n>80),counts);
+}catch(e){checks.push({name:'exception',ok:false,error:e.stack});}document.getElementById('result').textContent=JSON.stringify(checks,null,2);document.body.dataset.pass=String(checks.every(c=>c.ok));
+</script>

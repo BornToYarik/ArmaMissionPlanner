@@ -85,23 +85,14 @@ function edge(g,a,b,ps,oldDir,newDir){
 function neighbors(g,a,air=false,water=false){const x=a%g.nx,y=Math.floor(a/g.nx),r=[];for(let d=0;d<8;d++){const [dx,dy]=dirs[d],xx=x+dx,yy=y+dy;if(xx<0||yy<0||xx>=g.nx||yy>=g.ny)continue;
   const wrongSurface=i=>water?g.heights[i]>0:g.heights[i]<0;
   if(!air&&dx&&dy&&(g.blocked?.[y*g.nx+xx]||g.blocked?.[yy*g.nx+x]||wrongSurface(y*g.nx+xx)||wrongSurface(yy*g.nx+x)))continue;r.push([yy*g.nx+xx,d]);}return r;}
-const connectivityCache=new WeakMap();
-function connected(g,start,end,air,water,slope){
- if(air)return true;
- let cache=connectivityCache.get(g);if(!cache){cache=new Map();connectivityCache.set(g,cache);}
- const key=water+':'+slope;let components=cache.get(key);if(!components){components={labels:new Int32Array(g.nx*g.ny),serial:0};cache.set(key,components);}
- const {labels}=components;if(labels[start])return labels[start]===labels[end];
- const id=++components.serial,q=new Int32Array(labels.length);let head=0,tail=1;q[0]=start;labels[start]=id;
- while(head<tail){const a=q[head++],x=a%g.nx,y=Math.floor(a/g.nx);
-  for(let d=0;d<8;d++){const [dx,dy]=dirs[d],xx=x+dx,yy=y+dy;if(xx<0||yy<0||xx>=g.nx||yy>=g.ny)continue;
-   const b=yy*g.nx+xx;if(labels[b]||g.blocked?.[b]||(g.edgeMasks?.[a]&(1<<d)))continue;
-   const wrong=i=>!Number.isFinite(g.heights[i])||(water?g.heights[i]>0:g.heights[i]<0);
-   if(wrong(b)||dx&&dy&&(g.blocked?.[y*g.nx+xx]||g.blocked?.[yy*g.nx+x]||wrong(y*g.nx+xx)||wrong(yy*g.nx+x)))continue;
-   if(!water&&Math.abs(g.heights[b]-g.heights[a])>slope*g.step*(d%2?Math.SQRT2:1))continue;
-   labels[b]=id;q[tail++]=b;
-  }
+// A reverse, heading-free search gives an admissible travel-time bound.
+// This rules out slow detours before expanding their eight heading states.
+function routePotential(g,start,end,ps,roadMode,air,water){
+ const cost=new Float64Array(g.nx*g.ny).fill(Infinity),settled=new Uint8Array(cost.length),q=new Heap();cost[end]=0;q.push([0,end]);let frontier=0;
+ while(q.a.length){const [paid,a]=q.pop();if(paid!==cost[a]||settled[a])continue;settled[a]=1;frontier=paid;if(a===start)return {cost,settled,frontier};
+  for(const [b,d]of neighbors(g,a,air,water)){const next=paid+edge(g,b,a,ps,-1,(d+4)%8)*(roadMode&&!(g.roads[a]&&g.roads[b])?4:1);if(next<cost[b]){cost[b]=next;q.push([next,b]);}}
  }
- return labels[end]===id;
+ throw Error('Проходимый маршрут не найден');
 }
 export function route(g,from,to,ps,mode='free'){
   if(cell(g,from)<0||cell(g,to)<0)throw Error('Точка вне подготовленной карты');
@@ -112,14 +103,17 @@ export function route(g,from,to,ps,mode='free'){
   if(start<0||end<0){const p=start<0?from:to;if(!segmentClear(g,p,p))throw Error(start<0?'Начальная точка внутри препятствия':'Конечная точка внутри препятствия — поставьте её на свободном месте');throw Error('Нет проходимого соединения точки с маршрутной сеткой');}
   if(!air&&(g.blocked?.[start]||g.blocked?.[end]))throw Error('Точка внутри препятствия');
   const roadMode=mode==='road';if(roadMode&&!g.roads?.some(Boolean))throw Error('Нет данных дорожной сети');
-  if(!connected(g,start,end,air,water,slope))throw Error('Проходимый маршрут не найден');
+  const potential=routePotential(g,start,end,ps,roadMode,air,water);
   const size=g.nx*g.ny*8,cost=new Float64Array(size).fill(Infinity),prev=new Int32Array(size).fill(-1),q=new Heap();
   const vmax=Math.min(...ps.map(p=>Math.max(p.road,p.offroad)*1.12));
-  const ex=end%g.nx,ey=Math.floor(end/g.nx),h=i=>Math.hypot(i%g.nx-ex,Math.floor(i/g.nx)-ey)*g.step/vmax;
+  const ex=end%g.nx,ey=Math.floor(end/g.nx),h=i=>potential.settled[i]?potential.cost[i]:Math.max(potential.frontier,Math.hypot(i%g.nx-ex,Math.floor(i/g.nx)-ey)*g.step/vmax);
   for(let d=0;d<8;d++){cost[start*8+d]=0;q.push([h(start),start*8+d,0]);}
   let found=-1;
   while(q.a.length){const [,s,paid]=q.pop();if(paid!==cost[s])continue;const a=s>>3,old=s%8;if(a===end){found=s;break;}
-    for(const [b,d] of neighbors(g,a,air,water)){
+    const ax=a%g.nx,ay=Math.floor(a/g.nx);
+    for(let d=0;d<8;d++){const [dx,dy]=dirs[d],xx=ax+dx,yy=ay+dy;if(xx<0||yy<0||xx>=g.nx||yy>=g.ny)continue;
+      if(!air&&dx&&dy){const p=ay*g.nx+xx,r=yy*g.nx+ax;if(g.blocked?.[p]||g.blocked?.[r]||(water?g.heights[p]>0||g.heights[r]>0:g.heights[p]<0||g.heights[r]<0))continue;}
+      const b=yy*g.nx+xx;
       // Road alternative allows access from the endpoints; off-road traversals
       // are penalised, never labelled as a road-only or exact optimal route.
       const penalty=roadMode&&!(g.roads[a]&&g.roads[b])?4:1;

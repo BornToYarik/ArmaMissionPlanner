@@ -128,7 +128,7 @@ export class Environment {
    // model is still valid; one missing repair must not drop an entire tile.
    if(!repaired)throw error;d=meta.pack?(await this.pack(meta.pack))[meta.file]:await read(root+meta.file);
   }
-  const g=new THREE.BufferGeometry(),textureRefs=new Map();let created=[];
+  const g=new THREE.BufferGeometry(),textureRefs=new Map(),solidFoliage=visibility&&['tree','bush'].includes(meta.category);let created=[];
   try{
    const wait=workBudget(priority);if(wait)await wait;
    g.setAttribute('position',new THREE.Float32BufferAttribute(d.positions,3));g.setIndex(d.indices);if(d.uv2)g.setAttribute('buildingUv2',new THREE.Float32BufferAttribute(d.uv2,2));if(d.uvs)g.setAttribute('uv',new THREE.Float32BufferAttribute(d.uvs,2));if(!visibility)g.setAttribute('normal',new THREE.BufferAttribute(await meshNormals(g.attributes.position.array,g.index.array,priority),3));for(const group of d.groups||[])g.addGroup(group.start,group.count,group.materialIndex);
@@ -150,11 +150,11 @@ export class Environment {
    // before the material workers: otherwise three materials at a time create
    // a long request waterfall even when geometry is already cached.
    const dependencies=new Map(),addTexture=(name,mask=false,clamp=false)=>{if(name)dependencies.set([textureCacheKey(name),mask,clamp].join('|'),[name,mask,clamp]);};
-   if(!surfaceWater)for(const m of d.materials||[]){if(!visibility||m.alphaTest>0)addTexture(m.texture,false,!!m.bake);if(!visibility)for(const [i,layer]of (m.layers||[]).entries())if(layer.image?.texture)addTexture('../'+layer.image.texture,i===4);}
+   if(!surfaceWater)for(const m of d.materials||[]){if(!solidFoliage&&(!visibility||m.alphaTest>0))addTexture(m.texture,false,!!m.bake);if(!visibility)for(const [i,layer]of (m.layers||[]).entries())if(layer.image?.texture)addTexture('../'+layer.image.texture,i===4);}
    const textures=await Promise.allSettled([...dependencies.values()].map(args=>loadTexture(...args)));
    const failed=textures.find(r=>r.status==='rejected');if(failed)throw failed.reason;
    created=await mapLimited(d.materials||[{}],3,async(m,index)=>{
-    const map=!surfaceWater&&m.texture&&(!visibility||m.alphaTest>0)?await loadTexture(m.texture,false,!!m.bake):null;
+    const map=!surfaceWater&&!solidFoliage&&m.texture&&(!visibility||m.alphaTest>0)?await loadTexture(m.texture,false,!!m.bake):null;
     if(visibility)return new THREE.MeshBasicMaterial({map,alphaTest:m.alphaTest||0,transparent:!!m.transparent});
     // Native ground decals share the terrain plane. Their depth layer must be
     // ahead of the detailed terrain's -1 bias, also when nearing the horizon.

@@ -1,3 +1,4 @@
+import {mapLimited} from './wog/resource-cache.js';
 import {minimumObstacleHeight} from './visibility-policy.mjs';
 import * as T from './wog/vendor/three.module.js';
 import {foliageEnvelope} from './foliage-occluder.mjs';
@@ -31,7 +32,7 @@ function shapeRequest(mesh){let pending=shapeRequests.get(mesh.geometry);if(pend
  pending=new Promise((resolve,reject)=>{shapeJobs.set(id,{resolve,reject});shapeWorker.postMessage({id,category:mesh.userData.category,positions:g.attributes.position.array,indices:g.index?.array,groups:g.groups,materials:[mesh.material].flat().map(m=>({alphaTest:m.alphaTest,transparent:m.transparent}))});}).then(data=>{let geometry=null;if(data.positions){geometry=new T.BufferGeometry();geometry.setAttribute('position',new T.BufferAttribute(data.positions,3));if(data.indices)geometry.setIndex(new T.BufferAttribute(data.indices,1));}const value=mesh.userData.category==='building'?geometry:geometry?{geometry,foliage:data.foliage}:null;cacheShape(cache,mesh,()=>value);}).finally(()=>shapeRequests.delete(g));
  shapeRequests.set(g,pending);return pending;
 }
-export async function prepareVisibilityShapes(meshes){const loaders=[...new Set(meshes.map(m=>m.geometry?.userData.visibilityLoader).filter(Boolean))];for(let i=0;i<loaders.length;i+=3)await Promise.all(loaders.slice(i,i+3).map(load=>load()));const unique=new Map();for(const item of meshes){const mesh=visibilitySource(item);if(['building','tree','bush'].includes(mesh.userData.category))unique.set(mesh.geometry,mesh);}const work=[...unique.values()];for(let i=0;i<work.length;i+=3)await Promise.all(work.slice(i,i+3).map(shapeRequest));}
+export async function prepareVisibilityShapes(meshes){const loaders=[...new Set(meshes.map(m=>m.geometry?.userData.visibilityLoader).filter(Boolean))];await mapLimited(loaders,6,load=>load());const unique=new Map();for(const item of meshes){const mesh=visibilitySource(item);if(['building','tree','bush'].includes(mesh.userData.category))unique.set(mesh.geometry,mesh);}const work=[...unique.values()];await mapLimited(work,6,shapeRequest);}
 // Diagnostic consumers reuse the exact prepared policy geometry; CPU ray tests
 // remain independent of the cube sampling/projection under test.
 export function preparedVisibilityShape(mesh){return mesh.userData.category==='building'?{geometry:windowCache.get(mesh.geometry)}:canopyCache.get(mesh.geometry);}
@@ -141,7 +142,7 @@ function* visibilitySteps(renderer,{origin,radius,meshes,ground,detail,bounds,bl
  return {target,objectsOnly,pooled:true,origin:origin.clone(),radius,fullyUnknown,incomplete:unknown.length,resolution:size,prepareMs:prepared-started,submitMs,preparedReused:!!reuse};
 }
 
-const visibilityFrame=()=>new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
+const visibilityFrame=()=>new Promise(resolve=>setTimeout(resolve,0));
 export function visibilityDepth(renderer,options){
  const steps=visibilitySteps(renderer,options);
  if(!options.cooperative){let step;do{step=steps.next();}while(!step.done);return step.value;}
