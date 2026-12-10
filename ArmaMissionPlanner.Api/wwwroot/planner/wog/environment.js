@@ -8,6 +8,7 @@ import {sceneryMaterial} from './scene-lighting.js';
 import {prepareObjectAmbient} from './object-ambient.js';
 import {needsNativeFoliageResponse,applyNativeFoliageResponse} from './native-foliage.js';
 import {sceneryTexture} from './scenery-texture.js';
+import {nativeTextureDimensions,nativeTextureInfo} from '../native-texture-levels.mjs';
 import {decodeBrotli,packedAssetUrl} from './brotli-transport.js';
 import {EnvironmentBatches} from './environment-batches.js';
 import {detailCellKey,sceneryDetailPlan} from './scenery-detail-range.js';
@@ -117,18 +118,23 @@ export class Environment {
   const yieldBefore=workBudget(priority);if(yieldBefore)await yieldBefore;
   const repaired=meta.localNative||visibility?null:repairedEnvironmentFile(meta);
   const file=visibility?meta.visibilityFile:repaired||meta.file,pack=visibility?null:repaired?repairedEnvironmentPack(repaired):meta.pack;
-  const detailUrl=detail&&!surfaceWater&&!visibility?this.detailModels?.[meta.file]:null;
+  const detailUrl=detail&&!surfaceWater&&!visibility?meta.detailFile||this.detailModels?.[meta.file]:null;
   let d;
   // A transient failure must be retried, not cached forever as a high-LOD fallback.
+  if(detailUrl&&!detailUrl.startsWith('/blobs/'))d=await read(root+detailUrl);
   if(detailUrl?.startsWith('/blobs/'))d=await network(()=>requestedDetail(detailUrl,()=>{}),priority);
-  d??=pack?(await this.pack(pack))[file]:await read(root+file);
+  try{d??=pack?(await this.pack(pack))[file]:await read(root+file);}catch(error){
+   // Local packages may lack an optional server-side repair. The original
+   // model is still valid; one missing repair must not drop an entire tile.
+   if(!repaired)throw error;d=meta.pack?(await this.pack(meta.pack))[meta.file]:await read(root+meta.file);
+  }
   const g=new THREE.BufferGeometry(),textureRefs=new Map();let created=[];
   try{
    const wait=workBudget(priority);if(wait)await wait;
    g.setAttribute('position',new THREE.Float32BufferAttribute(d.positions,3));g.setIndex(d.indices);if(d.uv2)g.setAttribute('buildingUv2',new THREE.Float32BufferAttribute(d.uv2,2));if(d.uvs)g.setAttribute('uv',new THREE.Float32BufferAttribute(d.uvs,2));if(!visibility)g.setAttribute('normal',new THREE.BufferAttribute(await meshNormals(g.attributes.position.array,g.index.array,priority),3));for(const group of d.groups||[])g.addGroup(group.start,group.count,group.materialIndex);
    const loadTexture=async(name,mask=false,clamp=false)=>{const key=[textureCacheKey(name),mask,clamp].join('|');const texture=await cachedRequest(this.textures,key,async()=>{
-    if(this.textureDetails&&!mask&&/(?:^|\/)blobs\//.test(name)){
-     const texture=await this.textureDetails.load(root+name,async url=>sceneryTexture(await resource(url,'blob','default',priority)),priority);
+    if(this.textureDetails&&!visibility&&!mask&&(/(?:^|\/)blobs\//.test(name)||nativeTextureInfo(new URL(root+name,document.baseURI).pathname))){
+     const texture=await this.textureDetails.load(new URL(root+name,document.baseURI).href,async url=>{const parsed=new URL(url,location.href),size=Number(parsed.searchParams.get('plannerTextureSize'));parsed.searchParams.delete('plannerTextureSize');return sceneryTexture(await resource(parsed.href,'blob','default',priority),size?nativeTextureDimensions(parsed.pathname,size):null);},priority);
      texture.colorSpace=mask?THREE.NoColorSpace:THREE.SRGBColorSpace;
      texture.anisotropy=4;texture.wrapS=texture.wrapT=clamp?THREE.ClampToEdgeWrapping:THREE.RepeatWrapping;return texture;
     }
@@ -144,11 +150,12 @@ export class Environment {
    // before the material workers: otherwise three materials at a time create
    // a long request waterfall even when geometry is already cached.
    const dependencies=new Map(),addTexture=(name,mask=false,clamp=false)=>{if(name)dependencies.set([textureCacheKey(name),mask,clamp].join('|'),[name,mask,clamp]);};
-   if(!surfaceWater)for(const m of d.materials||[]){addTexture(m.texture,false,!!m.bake);for(const [i,layer]of (m.layers||[]).entries())if(layer.image?.texture)addTexture('../'+layer.image.texture,i===4);}
+   if(!surfaceWater)for(const m of d.materials||[]){if(!visibility||m.alphaTest>0)addTexture(m.texture,false,!!m.bake);if(!visibility)for(const [i,layer]of (m.layers||[]).entries())if(layer.image?.texture)addTexture('../'+layer.image.texture,i===4);}
    const textures=await Promise.allSettled([...dependencies.values()].map(args=>loadTexture(...args)));
    const failed=textures.find(r=>r.status==='rejected');if(failed)throw failed.reason;
    created=await mapLimited(d.materials||[{}],3,async(m,index)=>{
-    const map=!surfaceWater&&m.texture?await loadTexture(m.texture,false,!!m.bake):null;
+    const map=!surfaceWater&&m.texture&&(!visibility||m.alphaTest>0)?await loadTexture(m.texture,false,!!m.bake):null;
+    if(visibility)return new THREE.MeshBasicMaterial({map,alphaTest:m.alphaTest||0,transparent:!!m.transparent});
     // Native ground decals share the terrain plane. Their depth layer must be
     // ahead of the detailed terrain's -1 bias, also when nearing the horizon.
     // Single-pass transparency avoids drawing both sides of a flat decal.
@@ -161,9 +168,11 @@ export class Environment {
     return material;
    });
    const materials=d.groups?.length?created:created[0];
-   prepareObjectAmbient(g,materials,{category:meta.category,enabled:!!this.scene.userData.objectAmbientEnabled&&!surfaceWater&&!meta.groundDecal&&!meta.missionDecal,priority});
+   if(!visibility)prepareObjectAmbient(g,materials,{category:meta.category,enabled:!!this.scene.userData.objectAmbientEnabled&&!surfaceWater&&!meta.groundDecal&&!meta.missionDecal,priority});
    const model={geometry:g,materials,meta,detail:!!detailUrl,source:d.sourceModel,textureRefs};
-   if(!visibility&&meta.visibilityFile){const detailed=await this.readModel(id,false,true);g.userData.visibilityModel=detailed;g.addEventListener('dispose',()=>{detailed.geometry.dispose();for(const m of [detailed.materials].flat())m.dispose();});}
+   if(!visibility&&meta.visibilityFile&&detailUrl!==meta.visibilityFile){
+    g.userData.visibilityLoader=async()=>{if(g.userData.visibilityModel)return;this.visibilityGeometry??=new Map();g.userData.visibilityModel=await cachedRequest(this.visibilityGeometry,id,()=>this.readModel(id,false,true));};
+   }
    return model;
   }catch(error){g.dispose();for(const material of created)material.dispose();throw error;}
  }

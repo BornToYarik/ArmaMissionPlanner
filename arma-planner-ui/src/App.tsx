@@ -817,6 +817,8 @@ export default function App() {
   const [showMapNames, setShowMapNames] = useState<boolean>(true);
   const [showMapSymbols, setShowMapSymbols] = useState<boolean>(true);
   const [mapLocations, setMapLocations] = useState<WorldLocationsData>({ names: [], symbols: [] });
+  const cursorBadge = useRef<HTMLSpanElement>(null);
+  const cursorFrame = useRef<number | null>(null);
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
 
   // Инструменты 2D-карты: многосегментная линейка с азимутом и круги радиуса
@@ -1538,6 +1540,7 @@ export default function App() {
 
     const map = L.map(mapContainerRef.current, {
       crs: armaCrs,
+      preferCanvas: true,
       minZoom: 0,
       maxZoom: Math.max(maxZoom + 3, 9),
       zoomSnap: 0.5,
@@ -1926,7 +1929,12 @@ export default function App() {
       const y = Number(e.latlng.lat.toFixed(2));
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
 
-      setCursorPos({ x: Math.round(x), y: Math.round(y) });
+      if (cursorBadge.current) cursorBadge.current.textContent = `[X: ${Math.round(x)}, Y: ${Math.round(y)}]`;
+      // Panning must not rerender the complete mission UI on every mouse move.
+      if (mapToolRef.current !== 'pan') {
+        if (cursorFrame.current !== null) cancelAnimationFrame(cursorFrame.current);
+        cursorFrame.current = requestAnimationFrame(() => { cursorFrame.current = null; setCursorPos({ x, y }); });
+      }
 
       if (!drawMode || !startPt) return;
       currentPt = { x, y };
@@ -1949,6 +1957,8 @@ export default function App() {
     return () => {
       window.removeEventListener('keydown', handleAltWidthExpand);
       window.removeEventListener('mouseup', finishDrawing);
+      if (cursorFrame.current !== null) cancelAnimationFrame(cursorFrame.current);
+      cursorFrame.current = null;
       baseLayerGroupRef.current = null;
       locationsLayerGroupRef.current = null;
       measureLayerGroupRef.current = null;
@@ -3000,11 +3010,7 @@ export default function App() {
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                     <span>
                       Остров: <b className="text-slate-200">{mission.worldName}</b> ({mapConfig.worldSize} м, maxZoom: {mapConfig.maxZoom})
-                      {cursorPos && (
-                          <span className="ml-3 font-mono text-emerald-400">
-                          [X: {cursorPos.x}, Y: {cursorPos.y}]
-                        </span>
-                      )}
+                      <span ref={cursorBadge} className="ml-3 font-mono text-emerald-400" />
                     </span>
 
                           <div className="flex flex-wrap items-center gap-3">

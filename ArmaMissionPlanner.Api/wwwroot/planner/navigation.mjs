@@ -1,17 +1,18 @@
 import {json} from './scene.mjs';
 import {cell} from './core.mjs';
-import {footprint,addObstacle} from './navigation-obstacles.mjs';
+import {footprint} from './navigation-obstacles.mjs';
 import {gameplayObject} from './terrain-overlays.mjs';
 import {navigationSurface} from './navigation-scenery.mjs';
 import * as T from 'three';
 const pause=()=>new Promise(r=>setTimeout(r,0));
 export async function makeGrid(scene,bounds,step=null){
-  const size=scene.terrain.worldSize;step=step??Math.min(10,scene.detail.meta.cellSize);
+  const size=scene.terrain.worldSize;step=step??2;
   const x=Math.max(0,Math.floor(bounds[0]/step)*step),y=Math.max(0,Math.floor(bounds[1]/step)*step);
   const xmax=Math.min(size,bounds[2]),ymax=Math.min(size,bounds[3]);
-  step=Math.max(step,Math.ceil(Math.max(xmax-x,ymax-y)/550));
+  step=Math.max(step,Math.ceil(Math.max(xmax-x,ymax-y)/1100));
   const nx=Math.ceil((xmax-x)/step)+1,ny=Math.ceil((ymax-y)/step)+1;
   const g={x,y,nx,ny,step,heights:new Float32Array(nx*ny),blocked:new Uint8Array(nx*ny),roads:new Uint8Array(nx*ny),missing:0,polygons:[],obstacleBins:new Map(),edgeMasks:new Uint8Array(nx*ny)};
+  const polygons=[];
   const terrainMissing=await scene.nativeRegion(x,y,xmax,ymax);
   if(terrainMissing)throw Error('Подробный рельеф загружен не полностью. Повторите подготовку.');
   for(let j=0;j<ny;j++)for(let i=0;i<nx;i++)g.heights[j*nx+i]=scene.height(x+i*step,y+j*step);
@@ -28,7 +29,7 @@ export async function makeGrid(scene,bounds,step=null){
       const wx=a[1]+a[4]*xx+a[5]*yy+a[6]*zz,wy=a[3]-a[10]*xx-a[11]*yy-a[12]*zz;
       points.push([wx,wy]);
     }
-    addObstacle(g,footprint(points));
+    const polygon=footprint(points);if(polygon.length>=3)polygons.push(polygon);
   };
   for(const [i,tile]of tiles.entries()){scene.status(`Препятствия для маршрута: ${i+1}/${tiles.length}`);try{const rows=await env.tile(tile);await prepareRows(rows);for(const a of rows)blockRow(a);}catch{g.missing++;}await pause();}
   for(const rows of env.buildingCells?.values()||[]){await prepareRows(rows);for(const row of rows)blockRow(row);}
@@ -39,7 +40,7 @@ export async function makeGrid(scene,bounds,step=null){
     if(u?.missing){if(u.point[0]>=x&&u.point[0]<=xmax&&u.point[1]>=y&&u.point[1]<=ymax)g.missing++;continue;}
     mesh.updateMatrixWorld(true);mesh.geometry.computeBoundingBox();const b=mesh.geometry.boundingBox,points=[];
     for(const xx of [b.min.x,b.max.x])for(const yy of [b.min.y,b.max.y])for(const zz of [b.min.z,b.max.z]){const v=new T.Vector3(xx,yy,zz).applyMatrix4(mesh.matrixWorld);points.push([v.x+scene.half,scene.half-v.z]);}
-    const poly=footprint(points);if(poly.some(p=>p[0]>=x-200&&p[0]<=xmax+200&&p[1]>=y-200&&p[1]<=ymax+200))addObstacle(g,poly);
+    const poly=footprint(points);if(poly.some(p=>p[0]>=x-200&&p[0]<=xmax+200&&p[1]>=y-200&&p[1]<=ymax+200))polygons.push(poly);
   }
   let roadMeta,base=`maps/roads/${scene.world}/`;
   try{roadMeta=await json(base+'index.json');}catch{base=`roads/${scene.world}/`;try{roadMeta=await json(base+'index.json');}catch{}}
@@ -51,5 +52,17 @@ export async function makeGrid(scene,bounds,step=null){
       image.close();await pause();
     }catch{g.missing++;}}
   }
-  return g;
+  scene.status('Проверяю проходы между препятствиями…');
+  return buildObstacleGrid(g,polygons);
+}
+
+// Rasterising thin walls used to occupy the UI thread for seconds. Search and
+// obstacle preparation now use workers; drawing and marker input stay live.
+export function buildObstacleGrid(grid,polygons){
+ return new Promise((resolve,reject)=>{
+  const worker=new Worker(new URL('./navigation-grid-worker.mjs',import.meta.url),{type:'module'});
+  worker.onmessage=({data})=>{worker.terminate();data.error?reject(Error(data.error)):resolve(data.grid);};
+  worker.onerror=e=>{worker.terminate();reject(Error(e.message||'Ошибка подготовки препятствий'));};
+  worker.postMessage({grid,polygons},[grid.heights.buffer,grid.blocked.buffer,grid.roads.buffer,grid.edgeMasks.buffer]);
+ });
 }

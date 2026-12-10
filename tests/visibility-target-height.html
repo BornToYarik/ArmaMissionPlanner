@@ -25,6 +25,20 @@ try{
  check('object geometry still blocks low target',!classify(flat,1.7,[wall]));
  const clutter=new T.Mesh(new T.BoxGeometry(1,1.39,20),new T.MeshBasicMaterial());clutter.position.set(0,.695,0);
  check('objects below 1.4 m remain transparent',classify(flat,1.7,[clutter]));
+ const asyncDepth=await visibilityDepth(renderer,{origin:new T.Vector3(-10,1.7,0),radius:60,meshes:[wall],ground:flat,objectsOnly:true,size:512,cooperative:true});
+ const asyncMask=await projectVisibility(renderer,asyncDepth,{ground:flat,size:256,cooperative:true}),b=asyncMask.maskBounds,px=new Uint8Array(4);
+ renderer.readRenderTargetPixels(asyncMask.target,Math.floor((10-b.x)/b.z*256),Math.floor((b.y-.25)/b.w*256),1,1,px);
+ check('cooperative six-face rendering retains occlusion',!(px[0]>128&&px[1]>128));asyncMask.target.dispose();asyncMask.nearTarget.dispose();
+ const moved=await visibilityDepth(renderer,{origin:new T.Vector3(5,1.7,0),radius:60,meshes:[wall],ground:flat,objectsOnly:true,size:512,cooperative:true,faceYield:false});
+ const movedMask=projectVisibility(renderer,moved,{ground:flat,size:256}),mb=movedMask.maskBounds;
+ renderer.readRenderTargetPixels(movedMask.target,Math.floor((10-mb.x)/mb.z*256),Math.floor((mb.y-.25)/mb.w*256),1,1,px);
+ check('drag reuses prepared geometry but recomputes occlusion from new eye',moved.preparedReused&&px[0]>128&&px[1]>128);movedMask.target.dispose();movedMask.nearTarget.dispose();
+ wall.position.set(7.5,1.5,0);wall.updateMatrixWorld(true);
+ const shifted=visibilityDepth(renderer,{origin:new T.Vector3(5,1.7,0),radius:60,meshes:[wall],ground:flat,objectsOnly:true,size:512});
+ const shiftedMask=projectVisibility(renderer,shifted,{ground:flat,size:256}),sb=shiftedMask.maskBounds;
+ renderer.readRenderTargetPixels(shiftedMask.target,Math.floor((10-sb.x)/sb.z*256),Math.floor((sb.y-.25)/sb.w*256),1,1,px);
+ check('moving an obstacle invalidates the prepared scene',!shifted.preparedReused&&!(px[0]>128&&px[1]>128));shiftedMask.target.dispose();shiftedMask.nearTarget.dispose();
+ const cancelled=await visibilityDepth(renderer,{origin:new T.Vector3(),radius:60,meshes:[],ground:flat,objectsOnly:true,size:64,cooperative:true,cancelled:()=>true});check('superseded job never publishes a partial cube',cancelled===null);
  document.querySelector('#result').textContent=JSON.stringify({passed:checks.every(x=>x.ok),checks},null,2);
 }catch(e){document.querySelector('#result').textContent=JSON.stringify({error:e.stack,checks});}
 </script>

@@ -85,18 +85,37 @@ function edge(g,a,b,ps,oldDir,newDir){
 function neighbors(g,a,air=false,water=false){const x=a%g.nx,y=Math.floor(a/g.nx),r=[];for(let d=0;d<8;d++){const [dx,dy]=dirs[d],xx=x+dx,yy=y+dy;if(xx<0||yy<0||xx>=g.nx||yy>=g.ny)continue;
   const wrongSurface=i=>water?g.heights[i]>0:g.heights[i]<0;
   if(!air&&dx&&dy&&(g.blocked?.[y*g.nx+xx]||g.blocked?.[yy*g.nx+x]||wrongSurface(y*g.nx+xx)||wrongSurface(yy*g.nx+x)))continue;r.push([yy*g.nx+xx,d]);}return r;}
+const connectivityCache=new WeakMap();
+function connected(g,start,end,air,water,slope){
+ if(air)return true;
+ let cache=connectivityCache.get(g);if(!cache){cache=new Map();connectivityCache.set(g,cache);}
+ const key=water+':'+slope;let components=cache.get(key);if(!components){components={labels:new Int32Array(g.nx*g.ny),serial:0};cache.set(key,components);}
+ const {labels}=components;if(labels[start])return labels[start]===labels[end];
+ const id=++components.serial,q=new Int32Array(labels.length);let head=0,tail=1;q[0]=start;labels[start]=id;
+ while(head<tail){const a=q[head++],x=a%g.nx,y=Math.floor(a/g.nx);
+  for(let d=0;d<8;d++){const [dx,dy]=dirs[d],xx=x+dx,yy=y+dy;if(xx<0||yy<0||xx>=g.nx||yy>=g.ny)continue;
+   const b=yy*g.nx+xx;if(labels[b]||g.blocked?.[b]||(g.edgeMasks?.[a]&(1<<d)))continue;
+   const wrong=i=>!Number.isFinite(g.heights[i])||(water?g.heights[i]>0:g.heights[i]<0);
+   if(wrong(b)||dx&&dy&&(g.blocked?.[y*g.nx+xx]||g.blocked?.[yy*g.nx+x]||wrong(y*g.nx+xx)||wrong(yy*g.nx+x)))continue;
+   if(!water&&Math.abs(g.heights[b]-g.heights[a])>slope*g.step*(d%2?Math.SQRT2:1))continue;
+   labels[b]=id;q[tail++]=b;
+  }
+ }
+ return labels[end]===id;
+}
 export function route(g,from,to,ps,mode='free'){
   if(cell(g,from)<0||cell(g,to)<0)throw Error('Точка вне подготовленной карты');
   const air=ps.every(p=>p.name===profiles.air.name),water=ps.every(p=>p.name===profiles.water.name);
   if(!air){from=[from[0],from[1],water?0:gridHeight(g,...from)];to=[to[0],to[1],water?0:gridHeight(g,...to)];}
   const slope=Math.min(...ps.map(p=>p.slope));
   const start=g.polygons?navigationNode(g,from,air,water,slope):cell(g,from),end=g.polygons?navigationNode(g,to,air,water,slope):cell(g,to);
-  if(start<0||end<0)throw Error('Точка внутри препятствия или проход уже шага сетки');
+  if(start<0||end<0){const p=start<0?from:to;if(!segmentClear(g,p,p))throw Error(start<0?'Начальная точка внутри препятствия':'Конечная точка внутри препятствия — поставьте её на свободном месте');throw Error('Нет проходимого соединения точки с маршрутной сеткой');}
   if(!air&&(g.blocked?.[start]||g.blocked?.[end]))throw Error('Точка внутри препятствия');
   const roadMode=mode==='road';if(roadMode&&!g.roads?.some(Boolean))throw Error('Нет данных дорожной сети');
+  if(!connected(g,start,end,air,water,slope))throw Error('Проходимый маршрут не найден');
   const size=g.nx*g.ny*8,cost=new Float64Array(size).fill(Infinity),prev=new Int32Array(size).fill(-1),q=new Heap();
   const vmax=Math.min(...ps.map(p=>Math.max(p.road,p.offroad)*1.12));
-  const h=i=>distance(point(g,i),point(g,end))/vmax;
+  const ex=end%g.nx,ey=Math.floor(end/g.nx),h=i=>Math.hypot(i%g.nx-ex,Math.floor(i/g.nx)-ey)*g.step/vmax;
   for(let d=0;d<8;d++){cost[start*8+d]=0;q.push([h(start),start*8+d,0]);}
   let found=-1;
   while(q.a.length){const [,s,paid]=q.pop();if(paid!==cost[s])continue;const a=s>>3,old=s%8;if(a===end){found=s;break;}

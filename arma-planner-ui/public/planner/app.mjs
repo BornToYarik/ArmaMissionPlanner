@@ -128,6 +128,20 @@ function drawManual(){if(draft)scene.line('manual',[draft.center,...draft.manual
 async function manualPoint(p){if(!draft||!p)return;const next=appendManualPoint(draft.manual,p,draft.target);draft.manual=next.points;drawManual();if(next.complete)await acceptRoute('manual');}
 function clearDraft(){clearManualGoal();menu.hidden=true;if(draft?.manualId)scene.overlay(draft.manualId,null);draft=null;$('routeOptions').hidden=true;$('acceptManual').hidden=true;$('routeNext').hidden=true;setMode('select');}
 async function startRoute(target){const us=movers();if(!us.length)throw Error('Сначала выберите бойцов или технику');const center=us.reduce((a,u)=>a.map((v,i)=>v+u.point[i]/us.length),[0,0,0]);draft={units:us.map(u=>u.id),from:us.map(u=>[...u.point]),target,center,manual:[],manualId:'manual'};contextActions.replaceChildren();placeMenu(target);$('routeOptions').hidden=false;const air=us.every(u=>u.mobility==='air');$('roadRoute').hidden=air;$('manualRoute').hidden=air;$('freeRoute').textContent=air?'Прямой воздушный маршрут':'Самый быстрый без предпочтения дорог';$('routeState').textContent='Выберите способ построения участка.';}
+async function routeWithDetour(from,to,profiles,mode,points){
+ const query=()=>calculate('route',{from,to,profiles,mode});
+ try{return await query();}catch(error){
+  if(!/Проходимый маршрут не найден/.test(error.message))throw error;
+  for(const padding of [1800,4000]){
+   status('Ищу объезд за пределами прямого участка…');
+   const grid=await makeGrid(scene,[Math.min(...points.map(p=>p[0]))-padding,Math.min(...points.map(p=>p[1]))-padding,Math.max(...points.map(p=>p[0]))+padding,Math.max(...points.map(p=>p[1]))+padding]);
+   if(grid.missing)throw Error('Для объезда не загружены все препятствия. Повторите после загрузки.');
+   await calculate('grid',{grid});
+   try{return await query();}catch(next){if(!/Проходимый маршрут не найден/.test(next.message))throw next;error=next;}
+  }
+  throw Error('Проходимый объезд не найден в проверенной области. Проверьте ограждения и проходы рядом с целью.');
+ }
+}
 async function acceptRoute(kind){if(!draft)throw Error('Сначала укажите следующую точку');const us=draft.units.map(id=>scene.units.find(u=>u.id===id));const points=[...draft.from,draft.target,...draft.manual];const padding=600;
   let grid;if(kind!=='none'&&us.some(u=>u.mobility!=='air')){grid=await makeGrid(scene,[Math.min(...points.map(p=>p[0]))-padding,Math.min(...points.map(p=>p[1]))-padding,Math.max(...points.map(p=>p[0]))+padding,Math.max(...points.map(p=>p[1]))+padding]);if(grid.missing)throw Error(`Недостаточно данных о препятствиях (${grid.missing}). Маршрут не подтверждён.`);await calculate('grid',{grid});}
   const segments=[];let seconds=0;
@@ -137,7 +151,7 @@ async function acceptRoute(kind){if(!draft)throw Error('Сначала укаж�
     else if(kind==='manual'){
       const coarse=[draft.from[i],...draft.manual.map(p=>[p[0]+dx,p[1]+dy,p[2]]),end];
       const path=sampleManualPath(coarse,{step:grid.step,height:(x,y)=>scene.height(x,y),clear:(a,b)=>segmentClear(grid,a,b),inside:p=>cell(grid,p)>=0});result={points:path,seconds:travelTime(path,groupProfiles([u],scene.units),(a,b)=>grid.roads[cell(grid,a)]&&grid.roads[cell(grid,b)])};
-    }else result=await calculate('route',{from:draft.from[i],to:end,profiles:groupProfiles([u],scene.units),mode:kind});
+    }else result=await routeWithDetour(draft.from[i],end,groupProfiles([u],scene.units),kind,points);
     if(result.seconds!=null&&!Number.isFinite(result.seconds))throw Error('Маршрут слишком крутой для выбранного типа движения');
     segments.push({id:u.id,from:[...draft.from[i]],mode:kind,members:scene.units.filter(r=>r.carrier===u.id).map(r=>r.id),...result});seconds=Math.max(seconds,result.seconds||0);
   }
@@ -183,7 +197,7 @@ function observationRows(){scene.sightAreas=observations.filter(o=>o.enabled).ma
 function removeObservation(o){o.token.cancelled=true;scene.viewshed.remove(o.id);scene.removeWaypoint('view:'+o.id);observations.splice(observations.indexOf(o),1);observationRows();menu.hidden=true;queueSnapshot();}
 function actionMenu(p,actions,title='',anchor=null){contextActions.replaceChildren();$('routeOptions').hidden=true;$('routeNext').hidden=true;if(title){const h=document.createElement('b');h.textContent=title;contextActions.append(h);}for(const [label,fn]of actions){const b=document.createElement('button');b.textContent=label;b.onclick=()=>task(async()=>{menu.hidden=true;await fn();});contextActions.append(b);}placeMenu(p,anchor);}
 let previewTimer=null,previewRequest=null,previewGeneration=0,previewBusy=false;
-function previewObservation(key,p){if(!key.startsWith('view:'))return;scene.draggingSight=true;previewRequest={key,p:[...p]};if(previewTimer||previewBusy)return;previewTimer=requestAnimationFrame(async()=>{previewTimer=null;const request=previewRequest,generation=previewGeneration,o=observations.find(o=>'view:'+o.id===request.key);if(!o?.enabled)return;previewBusy=true;try{const result=await scene.visibility(request.p,o.eye,o.radius,{get cancelled(){return generation!==previewGeneration||request!==previewRequest;}},true);if(generation!==previewGeneration||request!==previewRequest){result?.target.dispose();result?.nearTarget?.dispose();return;}if(result)scene.viewshed.set(o.id,result,o.palette);}catch(e){console.warn(e);}finally{previewBusy=false;if(generation===previewGeneration&&previewRequest&&request!==previewRequest)previewObservation(previewRequest.key,previewRequest.p);}});}
+function previewObservation(key,p){if(!key.startsWith('view:'))return;scene.draggingSight=true;previewRequest={key,p:[...p]};if(previewTimer||previewBusy)return;previewTimer=requestAnimationFrame(async()=>{previewTimer=null;const request=previewRequest,generation=previewGeneration,o=observations.find(o=>'view:'+o.id===request.key);if(!o?.enabled)return;previewBusy=true;try{const result=await scene.visibility(request.p,o.eye,o.radius,{get cancelled(){return generation!==previewGeneration;}},true);if(generation!==previewGeneration){result?.target.dispose();result?.nearTarget?.dispose();return;}if(result)scene.viewshed.set(o.id,result,o.palette);}catch(e){console.warn(e);}finally{previewBusy=false;if(generation===previewGeneration&&previewRequest&&request!==previewRequest)previewObservation(previewRequest.key,previewRequest.p);}});}
 function endPreview(restore){scene.draggingSight=false;previewGeneration++;cancelAnimationFrame(previewTimer);previewTimer=null;const request=previewRequest;previewRequest=null;if(restore&&request){const o=observations.find(o=>'view:'+o.id===request.key);if(o)task(()=>moveMarker(request.key,o.point));}}
 function markerContext(key){const w=scene.waypoints.get(key);if(!w)return;if(key.startsWith('plan-marker:')){const m=planMarkers.find(m=>'plan-marker:'+m.id===key);if(m)actionMenu(w.p,[['Изменить метку',()=>changePlanMarker(m)],['Удалить метку',()=>moveMarker(key,null)]]);return;}if(key.startsWith('view:')){const o=observations.find(o=>'view:'+o.id===key);if(o)actionMenu(w.p,[['Смотреть из этой точки',()=>scene.eye(o.point,o.eye)],[o.enabled?'Скрыть обзор':'Показать обзор',()=>toggleObservation(o)],['Пересчитать обзор',()=>moveMarker(key,o.point)],['Удалить обзор',()=>removeObservation(o)]],observationTitle(o));}else actionMenu(w.p,[['Удалить вейпоинт',()=>moveMarker(key,null)]],'Вейпоинт');}
 async function moveMarker(key,p){
@@ -193,7 +207,7 @@ async function moveMarker(key,p){
  const ids=kind==='routegroup'?[...(scene.waypoints.get(key)?.members||[])]:[scene.units.find(u=>String(u.id)===uid)?.id],segments=r.segments.filter(s=>ids.includes(s.id));if(!segments.length)return;
  const center=segments.reduce((a,s)=>a.map((v,i)=>v+s.points.at(-1)[i]/segments.length),[0,0,0]),ends=routes.flatMap(r=>r.segments.filter(s=>ids.includes(s.id)).flatMap(s=>[s.from||s.points[0],s.points.at(-1)]));if(p)ends.push(p);const pad=600;
  status('Перестраиваю соседние участки маршрута…');let grid=null,nextRoutes=routes,positions=[];
- const rebuild=async(a,b,mode,original)=>{const u=scene.units.find(u=>u.id===original.id);if(u.mobility==='air')return airRoute(a,b,(x,y)=>scene.height(x,y),groupProfiles([u],scene.units));if(!grid){grid=await makeGrid(scene,[Math.min(...ends.map(p=>p[0]))-pad,Math.min(...ends.map(p=>p[1]))-pad,Math.max(...ends.map(p=>p[0]))+pad,Math.max(...ends.map(p=>p[1]))+pad]);if(grid.missing)throw Error('Не все препятствия загружены. Исходный маршрут сохранён.');await calculate('grid',{grid});}return calculate('route',{from:a,to:b,mode,profiles:[scene.units.find(u=>u.id===original.id).speedProfile]});};
+ const rebuild=async(a,b,mode,original)=>{const u=scene.units.find(u=>u.id===original.id);if(u.mobility==='air')return airRoute(a,b,(x,y)=>scene.height(x,y),groupProfiles([u],scene.units));if(!grid){grid=await makeGrid(scene,[Math.min(...ends.map(p=>p[0]))-pad,Math.min(...ends.map(p=>p[1]))-pad,Math.max(...ends.map(p=>p[0]))+pad,Math.max(...ends.map(p=>p[1]))+pad]);if(grid.missing)throw Error('Не все препятствия загружены. Исходный маршрут сохранён.');await calculate('grid',{grid});}return routeWithDetour(a,b,groupProfiles([u],scene.units),mode,ends);};
  for(const seg of segments){const u=scene.units.find(u=>u.id===seg.id),old=seg.points.at(-1),target=p?[p[0]+old[0]-center[0],p[1]+old[1]-center[1],p[2]]:null;if(target)target[2]=scene.height(target[0],target[1]);const result=await editWaypoint(nextRoutes,r.id,u.id,{point:target,initial:u.start,rebuild});nextRoutes=result.routes;positions.push([u,result.position]);}
  routes.splice(0,routes.length,...nextRoutes);for(const [u,position]of positions)if(u.carrier==null){u.point=position;const last=routes.flatMap(r=>r.segments.filter(s=>s.id===u.id)).at(-1);if(last)u.angles=[0,routeHeading(last,u.angles?.[1]||0),0];scene.updateActor(u);for(const rider of carriedBy(u,scene.units)){rider.point=[...u.point];scene.updateActor(rider);}}
  clearDraft();remountRoutes();status(p?'Вейпоинт перемещён, маршрут и время пересчитаны.':'Вейпоинт удалён, оставшиеся точки соединены заново.');
@@ -284,9 +298,9 @@ async function boot(data){if(scene)return;mission=data;scene=new PlanningScene($
   });
   view.addEventListener('pointermove',e=>{
     const overUi=e.target.closest('#sceneMenu,#sceneTools,.waypoint-label,#plannerRoster,#eyeControls,#compass3d,#circleBar');
-    if(!overUi)scene.cursor(scene.pick(e).point);else scene.cursor(null);
-    if(mode==='ruler'&&!busy&&!overUi){const p=scene.pick(e).point;if(p)scene.multiRuler(ruler.move(p));}
-    if(mode==='circle'&&!busy&&!overUi){const p=scene.pick(e).point;if(p)scene.drawCircles(rangeCircles,circleGesture.move(p));}
+    const hoverPoint=!overUi?scene.pick(e,{units:false}).point:null;if(!overUi)scene.cursor(hoverPoint);else scene.cursor(null);
+    if(mode==='ruler'&&!busy&&!overUi){const p=hoverPoint;if(p)scene.multiRuler(ruler.move(p));}
+    if(mode==='circle'&&!busy&&!overUi){const p=hoverPoint;if(p)scene.drawCircles(rangeCircles,circleGesture.move(p));}
     if(!down||mode!=='select')return;
     if(down.hit.ids.length&&!down.shift){
       if(Math.hypot(down.x-e.clientX,down.y-e.clientY)<=7)return;

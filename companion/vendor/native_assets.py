@@ -81,6 +81,7 @@ def run_upgrade(store, folders, quality, log, app):
         except FileNotFoundError:actors=store.json('models/catalog.json',original=True)
     env_path='environment/worlds/'+store.manifest['world']+'.json'
     environment=store.json(env_path,original=True)
+    existing_environment=store.json(env_path) if hasattr(store,'mission') else None
     mission_path='data/'+store.replay+'/mission-context.json'
     try:mission=store.json(mission_path,original=True)
     except (FileNotFoundError,json.JSONDecodeError):mission=None
@@ -99,7 +100,11 @@ def run_upgrade(store, folders, quality, log, app):
             if source not in index:
                 report.append({'model':str(key),'kind':kind,'result':'Сохранена модель сайта: исходник не найден','file':meta.get('file')});continue
             budget=nature_budget if meta.get('category') in ('tree','bush','rock') else actor_budget
-            highest=hasattr(store,'mission') and kind=='environment' and meta.get('category') in ('building','rock')
+            planner_environment=hasattr(store,'mission') and kind=='environment'
+            # Use native distant LODs with the replay renderer's near-detail
+            # switch; keep highest detail independently for LOS and roofs.
+            if planner_environment:budget=250 if meta.get('category') in ('tree','bush') else 1000
+            highest=False
             signature=(source,budget,meta.get('lod'),highest)
             if signature not in seen:
                 output=work/(str(len(jobs))+'.json');seen[signature]=output
@@ -108,7 +113,14 @@ def run_upgrade(store, folders, quality, log, app):
                 if 'lod' in meta:job['referenceLod']=meta['lod']
                 jobs.append(job)
             models.append((kind,str(key),meta,seen[signature]))
-            if hasattr(store,'mission') and kind=='environment' and meta.get('category') in ('tree','bush'):
+            if planner_environment:
+                previous_models=(existing_environment or {}).get('models',{})
+                previous=(previous_models.get(str(key),{}) if isinstance(previous_models,dict) else previous_models[int(key)] if int(key)<len(previous_models) else {}) or {}
+                if previous.get('visibilityTextureSize')==texture_size and previous.get('localNative') and normalize(previous.get('sourceModel',''))==source and previous.get('visibilityFile') and (store.root/'overrides/environment'/previous['visibilityFile']).is_file():
+                    meta['visibilityFile']=meta['detailFile']=previous['visibilityFile']
+                    meta['visibilitySourceLod']=previous.get('visibilitySourceLod')
+                    meta['visibilityTextureSize']=texture_size
+                    continue
                 visibility_signature=(source,'visibility-highest')
                 if visibility_signature not in seen:
                     output=work/(str(len(jobs))+'.json');seen[visibility_signature]=output
@@ -145,7 +157,9 @@ def run_upgrade(store, folders, quality, log, app):
                     if kind=='actor':actor_overrides[key]=result
                     elif kind=='visibility':
                         visibility_owners[id(meta)]['visibilityFile']=meta['file']
+                        visibility_owners[id(meta)]['detailFile']=meta['file']
                         visibility_owners[id(meta)]['visibilitySourceLod']=raw['lod']
+                        visibility_owners[id(meta)]['visibilityTextureSize']=texture_size
                     else:
                         meta.pop('pack',None);meta.update(bounds=result['bounds'],minY=result['minY'],triangles=len(result['indices'])//3,localNative=True,sourceModel=raw.get('sourceModel') or source_for(meta,lookup))
                     good+=1

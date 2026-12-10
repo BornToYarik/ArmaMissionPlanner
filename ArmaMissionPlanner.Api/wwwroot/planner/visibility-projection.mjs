@@ -37,8 +37,16 @@ function bakeVisibility(renderer,result,{ground,detail,bounds,blend=1,size=2048,
 // A close mask gives sub-metre edges around the observer without making the
 // entire multi-kilometre mask 4x larger. Both masks use the same full-detail rays.
 export function projectVisibility(renderer,result,options){
+ if(options.cooperative)return projectVisibilityOverFrames(renderer,result,options);
  const full=bakeVisibility(renderer,result,options);let near;
  try{near=bakeVisibility(renderer,result,{...options,size:1536,maskRadius:Math.min(result.radius,384)});}
+ catch(e){full.target.dispose();throw e;}finally{if(!result.pooled)result.target.dispose();}
+ return {...full,nearTarget:near.target,nearBounds:near.maskBounds};
+}
+
+async function projectVisibilityOverFrames(renderer,result,options){
+ const full=bakeVisibility(renderer,result,options);let near;
+ try{await new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));near=bakeVisibility(renderer,result,{...options,size:1536,maskRadius:Math.min(result.radius,384)});}
  catch(e){full.target.dispose();throw e;}finally{if(!result.pooled)result.target.dispose();}
  return {...full,nearTarget:near.target,nearBounds:near.maskBounds};
 }

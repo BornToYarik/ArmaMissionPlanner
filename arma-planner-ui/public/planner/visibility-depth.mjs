@@ -2,20 +2,23 @@ import {minimumObstacleHeight} from './visibility-policy.mjs';
 import * as T from './wog/vendor/three.module.js';
 import {foliageEnvelope} from './foliage-occluder.mjs';
 import {windowClosures} from './building-occluder.mjs';
+import {EnvironmentBatches} from './wog/environment-batches.js';
 const terrainCache=new WeakMap(),canopyCache=new WeakMap(),windowCache=new WeakMap();
 const rendererCaches=new WeakMap();
 const copyCache=new WeakMap(),boundsCache=new WeakMap();
 const visibilitySources=new WeakMap();
+function sceneStamp(meshes,unknown){return {meshes:meshes.map(m=>({mesh:m,geometry:m.geometry,detail:m.geometry.userData.visibilityModel?.geometry,version:m.instanceMatrix?.version,count:m.count,matrix:[...m.matrixWorld.elements]})),unknown:unknown.map(b=>b.clone())};}
+function sameScene(stamp,meshes,unknown){return stamp&&stamp.meshes.length===meshes.length&&stamp.unknown.length===unknown.length&&stamp.meshes.every((r,i)=>{const m=meshes[i];return r.mesh===m&&r.geometry===m.geometry&&r.detail===m.geometry.userData.visibilityModel?.geometry&&r.version===m.instanceMatrix?.version&&r.count===m.count&&r.matrix.every((v,k)=>v===m.matrixWorld.elements[k]);})&&stamp.unknown.every((b,i)=>b.equals(unknown[i]));}
 // Display quality never determines the foliage used for sight calculations.
 export function visibilitySource(source){const model=source.geometry?.userData.visibilityModel;if(!model)return source;
- let copy=visibilitySources.get(source);if(!copy){copy=Object.create(source);copy.geometry=model.geometry;copy.material=model.materials;copy.userData={...source.userData,sightSource:source};visibilitySources.set(source,copy);}return copy;
+ let copy=visibilitySources.get(source);if(!copy||copy.geometry!==model.geometry){copy=Object.create(source);copy.geometry=model.geometry;copy.material=model.materials;copy.userData={...source.userData,sightSource:source};visibilitySources.set(source,copy);}return copy;
 }
 function placedBounds(source){const key=source.matrixWorld.elements.join(','),version=source.instanceMatrix?.version||0,count=source.isInstancedMesh?source.count:1;let cached=boundsCache.get(source);if(cached?.key===key&&cached.version===version&&cached.count===count)return cached.rows;
  if(!source.geometry.boundingBox)source.geometry.computeBoundingBox();const matrix=new T.Matrix4(),box=new T.Box3(),rows=new Float64Array(count*5);
  for(let i=0;i<count;i++){if(source.isInstancedMesh){source.getMatrixAt(i,matrix);matrix.premultiply(source.matrixWorld);}else matrix.copy(source.matrixWorld);box.copy(source.geometry.boundingBox).applyMatrix4(matrix);rows.set([box.min.x,box.min.z,box.max.x,box.max.z,box.max.y-box.min.y],i*5);}
  boundsCache.set(source,{key,version,count,rows});return rows;
 }
-function reusableCopy(source,geometry,mats){const owner=source.userData.sightSource||source;let cache=copyCache.get(owner);if(!cache){cache=new Map();copyCache.set(owner,cache);}let copy=cache.get(geometry);if(!copy){copy=source.isInstancedMesh?new T.InstancedMesh(geometry,mats,source.count):new T.Mesh(geometry,mats);cache.set(geometry,copy);geometry.addEventListener('dispose',()=>{copy.isInstancedMesh&&copy.dispose();cache.delete(geometry);});}copy.material=mats;return copy;}
+function reusableCopy(source,geometry,mats,terrain=false){const owner=source.userData.sightSource||source;let cache=copyCache.get(owner);if(!cache){cache=new Map();copyCache.set(owner,cache);}let copy=cache.get(geometry);if(!copy){copy=terrain?new T.Mesh(geometry,mats):new T.InstancedMesh(geometry,mats,source.isInstancedMesh?source.count:1);cache.set(geometry,copy);geometry.addEventListener('dispose',()=>{copy.isInstancedMesh&&copy.dispose();cache.delete(geometry);});}copy.material=mats;return copy;}
 function cachedTerrain(source,origin,blend){const key=source.matrixWorld.elements.join(',')+':'+blend;let entry=terrainCache.get(source.geometry);if(entry?.key!==key){entry?.geometry.dispose();entry={key,reference:origin.clone(),geometry:terrainPlanes(source,origin,blend)};terrainCache.set(source.geometry,entry);if(!source.geometry.userData.sightCache){source.geometry.userData.sightCache=true;source.geometry.addEventListener('dispose',()=>{terrainCache.get(source.geometry)?.geometry.dispose();terrainCache.delete(source.geometry);});}}return entry;}
 function cacheShape(cache,source,create){if(!cache.has(source.geometry)){const result=create();cache.set(source.geometry,result);source.geometry.addEventListener('dispose',()=>{const result=cache.get(source.geometry);(result?.geometry||result)?.dispose();cache.delete(source.geometry);});}return cache.get(source.geometry);}
 // Prepare expensive window/crown topology outside the UI thread. Only original
@@ -28,7 +31,7 @@ function shapeRequest(mesh){let pending=shapeRequests.get(mesh.geometry);if(pend
  pending=new Promise((resolve,reject)=>{shapeJobs.set(id,{resolve,reject});shapeWorker.postMessage({id,category:mesh.userData.category,positions:g.attributes.position.array,indices:g.index?.array,groups:g.groups,materials:[mesh.material].flat().map(m=>({alphaTest:m.alphaTest,transparent:m.transparent}))});}).then(data=>{let geometry=null;if(data.positions){geometry=new T.BufferGeometry();geometry.setAttribute('position',new T.BufferAttribute(data.positions,3));if(data.indices)geometry.setIndex(new T.BufferAttribute(data.indices,1));}const value=mesh.userData.category==='building'?geometry:geometry?{geometry,foliage:data.foliage}:null;cacheShape(cache,mesh,()=>value);}).finally(()=>shapeRequests.delete(g));
  shapeRequests.set(g,pending);return pending;
 }
-export async function prepareVisibilityShapes(meshes){const unique=new Map();for(const item of meshes){const mesh=visibilitySource(item);if(['building','tree','bush'].includes(mesh.userData.category))unique.set(mesh.geometry,mesh);}const work=[...unique.values()];for(let i=0;i<work.length;i+=3)await Promise.all(work.slice(i,i+3).map(shapeRequest));}
+export async function prepareVisibilityShapes(meshes){const loaders=[...new Set(meshes.map(m=>m.geometry?.userData.visibilityLoader).filter(Boolean))];for(let i=0;i<loaders.length;i+=3)await Promise.all(loaders.slice(i,i+3).map(load=>load()));const unique=new Map();for(const item of meshes){const mesh=visibilitySource(item);if(['building','tree','bush'].includes(mesh.userData.category))unique.set(mesh.geometry,mesh);}const work=[...unique.values()];for(let i=0;i<work.length;i+=3)await Promise.all(work.slice(i,i+3).map(shapeRequest));}
 // Diagnostic consumers reuse the exact prepared policy geometry; CPU ray tests
 // remain independent of the cube sampling/projection under test.
 export function preparedVisibilityShape(mesh){return mesh.userData.category==='building'?{geometry:windowCache.get(mesh.geometry)}:canopyCache.get(mesh.geometry);}
@@ -46,11 +49,15 @@ export function terrainPlanes(source,origin,blend=1){
 }
 // Six views from the observer. Texels store first-surface planes, not a coarse
 // ground mask. Plane intersection avoids depth bias on grazing terrain rays.
-export function visibilityDepth(renderer,{origin,radius,meshes,ground,detail,bounds,blend=1,unknown=[],size=768,objectsOnly=false}){
+function* visibilitySteps(renderer,{origin,radius,meshes,ground,detail,bounds,blend=1,unknown=[],size=768,objectsOnly=false,faceYield=true}){
  if(!renderer.extensions.has('EXT_color_buffer_float'))throw Error('Для точного обзора нужна поддержка EXT_color_buffer_float в браузере.');
  let cache=rendererCaches.get(renderer);if(!cache){cache={materials:new Map(),targets:new Map(),unknownGeometry:new T.BoxGeometry(1,1,1),unknownMeshes:[],hidden:new T.MeshBasicMaterial({visible:false})};rendererCaches.set(renderer,cache);}
  let target=cache.targets.get(size);if(!target){target=new T.WebGLCubeRenderTarget(size,{type:T.FloatType,minFilter:T.NearestFilter,magFilter:T.NearestFilter,generateMipmaps:false,depthBuffer:true});cache.targets.set(size,target);}
- const started=performance.now(),root=new T.Scene(),owned=[];
+ const started=performance.now();
+ const previous=cache.prepared,reuse=objectsOnly&&previous?.radius===radius&&origin.distanceTo(previous.anchor)<192&&sameScene(previous.stamp,meshes,unknown);
+ const root=reuse?previous.root:new T.Scene();root.matrixAutoUpdate=false;
+ const preparationRadius=radius+256;
+ if(!reuse&&previous){for(const entry of previous.batches.groups.values())entry.mesh.dispose();cache.prepared=null;}
  const material=(source={},terrain=0)=>{
   const map=source.alphaTest>0?source.map:null;map?.updateMatrix();
   const key=terrain+'|'+(map?.uuid||'')+'|'+(source.alphaTest||0),old=cache.materials.get(key);if(old){old.uniforms.eye.value=origin;old.uniforms.detailBounds.value=bounds||new T.Vector4(1,1,-1,-1);old.uniforms.blend.value=blend;return old;}
@@ -95,7 +102,7 @@ export function visibilityDepth(renderer,{origin,radius,meshes,ground,detail,bou
  };
  const add=(source,terrain=0,simplify=true,allowed=null)=>{
   if(!source?.geometry)return;source.updateMatrixWorld(true);
-  if(!terrain&&simplify){const rows=placedBounds(source),near=i=>{if(rows[i+4]<minimumObstacleHeight-1e-6)return false;const x=Math.max(rows[i],Math.min(rows[i+2],origin.x)),z=Math.max(rows[i+1],Math.min(rows[i+3],origin.z));return (x-origin.x)**2+(z-origin.z)**2<=radius*radius;};if(source.isInstancedMesh){allowed=[];for(let i=0;i<source.count;i++)if(near(i*5))allowed.push(i);if(!allowed.length)return;}else if(!near(0))return;}
+  if(!terrain&&simplify){const rows=placedBounds(source),near=i=>{if(rows[i+4]<minimumObstacleHeight-1e-6)return false;const x=Math.max(rows[i],Math.min(rows[i+2],origin.x)),z=Math.max(rows[i+1],Math.min(rows[i+3],origin.z));return (x-origin.x)**2+(z-origin.z)**2<=preparationRadius*preparationRadius;};if(source.isInstancedMesh){allowed=[];for(let i=0;i<source.count;i++)if(near(i*5))allowed.push(i);if(!allowed.length)return;}else if(!near(0))return;}
 
   let mats=Array.isArray(source.material)?source.material.map(m=>material(m,terrain)):material(source.material,terrain);
   if(simplify&&['tree','bush'].includes(source.userData.category)){
@@ -106,16 +113,37 @@ export function visibilityDepth(renderer,{origin,radius,meshes,ground,detail,bou
    const g=cacheShape(windowCache,source,()=>windowClosures(source.geometry));if(g){const closure=Object.create(source);closure.geometry=g;closure.material={};closure.userData={...source.userData,sightSource:source};add(closure,0,false,allowed);}
   }
   let geometry=source.geometry;if(terrain){const cached=cachedTerrain(source,origin,terrain===2?blend:1);geometry=cached.geometry;for(const m of [mats].flat())m.uniforms.planeEyeOffset.value.subVectors(origin,cached.reference);}
-  const copy=reusableCopy(source,geometry,mats);if(source.isInstancedMesh){const ids=allowed?.join(',')??'all',version=source.instanceMatrix.version;if(copy.userData.ids!==ids||copy.userData.version!==version){const matrix=new T.Matrix4();(allowed||Array.from({length:source.count},(_,i)=>i)).forEach((id,i)=>{source.getMatrixAt(id,matrix);copy.setMatrixAt(i,matrix);});copy.count=allowed?.length??source.count;copy.instanceMatrix.needsUpdate=true;copy.boundingSphere=null;copy.userData.ids=ids;copy.userData.version=version;}}
-  copy.matrix.copy(source.matrixWorld);copy.matrixAutoUpdate=false;copy.frustumCulled=true;root.add(copy);
+  const copy=reusableCopy(source,geometry,mats,!!terrain);
+  if(!terrain){const matrix=new T.Matrix4();if(source.isInstancedMesh){(allowed||Array.from({length:source.count},(_,i)=>i)).forEach((id,i)=>{source.getMatrixAt(id,matrix);matrix.premultiply(source.matrixWorld);copy.setMatrixAt(i,matrix);});copy.count=allowed?.length??source.count;}else{copy.setMatrixAt(0,source.matrixWorld);copy.count=1;}copy.instanceMatrix.needsUpdate=true;copy.boundingSphere=null;copy.matrix.identity();copy.userData.groundBounds=[0,0,0,0];}
+  else copy.matrix.copy(source.matrixWorld);
+  copy.matrixAutoUpdate=false;copy.frustumCulled=true;copy.visible=true;root.add(copy);
  };
- if(!objectsOnly){add(ground,1);add(detail,2);}for(const mesh of meshes)add(visibilitySource(mesh));
+ if(!reuse){if(!objectsOnly){add(ground,1);add(detail,2);}let budget=performance.now();for(const mesh of meshes){add(visibilitySource(mesh));if(performance.now()-budget>3){yield;budget=performance.now();}}}
  const fullyUnknown=unknown.some(b=>b.containsPoint(origin));
- let unknownIndex=0;for(const box of unknown){const x=Math.max(box.min.x,Math.min(box.max.x,origin.x)),z=Math.max(box.min.z,Math.min(box.max.z,origin.z));if((x-origin.x)**2+(z-origin.z)**2>radius*radius)continue;const minY=Math.max(box.min.y,origin.y-radius),maxY=Math.min(box.max.y,origin.y+radius);let m=cache.unknownMeshes[unknownIndex];if(!m){m=new T.Mesh(cache.unknownGeometry,material());cache.unknownMeshes[unknownIndex]=m;}m.material=material();m.position.set((box.min.x+box.max.x)/2,(minY+maxY)/2,(box.min.z+box.max.z)/2);m.scale.set(box.max.x-box.min.x,maxY-minY,box.max.z-box.min.z);root.add(m);unknownIndex++;}
+ if(!reuse){let unknownIndex=0;for(const box of unknown){const x=Math.max(box.min.x,Math.min(box.max.x,origin.x)),z=Math.max(box.min.z,Math.min(box.max.z,origin.z));if((x-origin.x)**2+(z-origin.z)**2>preparationRadius*preparationRadius)continue;const minY=Math.max(box.min.y,origin.y-preparationRadius),maxY=Math.min(box.max.y,origin.y+preparationRadius);let m=cache.unknownMeshes[unknownIndex];if(!m){m=new T.Mesh(cache.unknownGeometry,material());cache.unknownMeshes[unknownIndex]=m;}m.material=material();m.position.set((box.min.x+box.max.x)/2,(minY+maxY)/2,(box.min.z+box.max.z)/2);m.scale.set(box.max.x-box.min.x,maxY-minY,box.max.z-box.min.z);root.add(m);unknownIndex++;}}
+ const batches=reuse?previous.batches:new EnvironmentBatches(root);
+ if(!reuse){batches.sync([...root.children],new Map());root.updateMatrixWorld(true);if(objectsOnly)cache.prepared={root,batches,stamp:sceneStamp(meshes,unknown),radius,anchor:origin.clone()};}
+ for(const m of cache.materials.values())m.uniforms.eye.value=origin;
  const prepared=performance.now();
  const camera=new T.CubeCamera(.05,radius,target);camera.position.copy(origin);
- const oldColor=renderer.getClearColor(new T.Color()),oldAlpha=renderer.getClearAlpha(),oldTarget=renderer.getRenderTarget();
- try{renderer.setClearColor(0,0);camera.update(renderer,root);}
- finally{renderer.setRenderTarget(oldTarget);renderer.setClearColor(oldColor,oldAlpha);for(const g of owned)g.dispose();}
- return {target,objectsOnly,pooled:true,origin:origin.clone(),radius,fullyUnknown,incomplete:unknown.length,resolution:size,prepareMs:prepared-started,submitMs:performance.now()-prepared};
+ // The six cameras and face order are exactly CubeCamera.update from the
+ // replay's Three.js renderer; restoring state between faces permits input.
+ camera.updateMatrixWorld();camera.coordinateSystem=renderer.coordinateSystem;camera.updateCoordinateSystem();
+ let submitMs=0;
+ for(let face=0;face<6;face++){
+  const oldColor=renderer.getClearColor(new T.Color()),oldAlpha=renderer.getClearAlpha(),oldTarget=renderer.getRenderTarget(),oldFace=renderer.getActiveCubeFace(),oldMip=renderer.getActiveMipmapLevel(),xr=renderer.xr.enabled;
+  const begin=performance.now();
+  try{renderer.xr.enabled=false;batches.visibility.update(batches.groups,camera.children[face]);renderer.setClearColor(0,0);renderer.setRenderTarget(target,face,0);renderer.render(root,camera.children[face]);}
+  finally{renderer.xr.enabled=xr;renderer.setRenderTarget(oldTarget,oldFace,oldMip);renderer.setClearColor(oldColor,oldAlpha);}
+  submitMs+=performance.now()-begin;if(face<5&&faceYield)yield;
+ }
+ target.texture.needsPMREMUpdate=true;if(!objectsOnly)for(const entry of batches.groups.values())entry.mesh.dispose();
+ return {target,objectsOnly,pooled:true,origin:origin.clone(),radius,fullyUnknown,incomplete:unknown.length,resolution:size,prepareMs:prepared-started,submitMs,preparedReused:!!reuse};
+}
+
+const visibilityFrame=()=>new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
+export function visibilityDepth(renderer,options){
+ const steps=visibilitySteps(renderer,options);
+ if(!options.cooperative){let step;do{step=steps.next();}while(!step.done);return step.value;}
+ return (async()=>{try{for(;;){await visibilityFrame();if(options.cancelled?.())return null;const step=steps.next();if(step.done)return step.value;}}finally{steps.return();}})();
 }
